@@ -1,0 +1,24 @@
+# logrotate configuration for XG1X2
+# /etc/logrotate.d/xg1x2
+
+/var/log/xg1x2/xg1x2.log {
+    daily           # 每天轮转
+    rotate 10      # 保留10个文件
+    compress       # 压缩旧日志
+    delaycompress  # 延迟压缩
+    missingok      # 忽略不存在的文件
+    notifempty    # 空文件不轮转
+    create 0644 root root  # 新文件权限
+    dateext        # 使用日期作为后缀
+}
+
+/var/log/xg1x2/switch.log {
+    daily
+    rotate 10
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0644 root root
+    dateext
+}

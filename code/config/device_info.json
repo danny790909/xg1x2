@@ -1,0 +1,22 @@
+{
+  "device": {
+    "model": "XG1X2-RM-1x2",
+    "hw_version": "1.0",
+    "sw_version": "1.0.0",
+    "boot_version": "1.0.0",
+    "serial": "XG1X2-20260101-001",
+    "mac": "00:11:22:33:44:55",
+    "manufacturer": "深圳市一飞通讯技术有限公司"
+  },
+  "network": {
+    "ip": "192.168.5.88",
+    "netmask": "255.255.255.0",
+    "gateway": "192.168.5.1",
+    "hostname": "Micas"
+  },
+  "service": {
+    "ssh_enabled": true,
+    "telnet_enabled": false,
+    "log_enabled": true
+  }
+}

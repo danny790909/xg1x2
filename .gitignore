@@ -1,0 +1,27 @@
+# 编译产物
+**/bin/
+**/*.a
+**/*.o
+**/lib/
+core.bin
+
+# pkg_src 里的源码包太大，不需要版本管理
+pkg_src/
+
+# 日志和临时文件
+*.log
+*.tmp
+*.core
+
+# 备份文件
+*.bak
+*.swp
+*.swo
+*~
+
+# 不需要版本管理的目录
+backup/
+worklog/
+outarmbin/
+docs/manual/*.docx
+docs/manual/__pycache__/

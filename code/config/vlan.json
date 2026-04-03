@@ -1,0 +1,9 @@
+{
+  "enabled": 1,
+  "port_mode": 0,
+  "mgmt_vid": 1,
+  "num_vlans": 1,
+  "entries": [
+    {"vid":1,"name":"default","port_mask":7,"tagged_mask":0,"pvid":1,"active":1}
+  ]
+}
