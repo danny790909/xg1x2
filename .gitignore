@@ -2,8 +2,12 @@
 **/bin/
 **/*.a
 **/*.o
-**/lib/
+**/*.so
 core.bin
+
+# 编译生成的测试程序
+**/test/gpio_test
+**/test/log_test
 
 # pkg_src 里的源码包太大，不需要版本管理
 pkg_src/
@@ -25,3 +29,12 @@ worklog/
 outarmbin/
 docs/manual/*.docx
 docs/manual/__pycache__/
+
+# 本地私有目录（不需要）
+etc/
+file/
+local/
+project_docs/
+update/
+code/.build_version
+code/core/src/xg1x2_biz.c.bak2
