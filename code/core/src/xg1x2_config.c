@@ -52,8 +52,6 @@ static const xg_device_config_t g_default_config = {
     .snmp_community = "public",
     .snmp_trap_port = 162,
     .syslog_port = 514,
-    .ntp_server = "pool.ntp.org",
-    .ntp_interval = 600,
     .timezone = "Asia/Tokyo",
 };
 
@@ -192,8 +190,6 @@ static int config_save_to_file(void)
             g_config.syslog_addr[1][0] ? g_config.syslog_addr[1] : "");
     fprintf(fp, "  \"syslog_3\": \"%s\",\n",
             g_config.syslog_addr[2][0] ? g_config.syslog_addr[2] : "");
-    fprintf(fp, "  \"ntp_server\": \"%s\",\n", g_config.ntp_server);
-    fprintf(fp, "  \"ntp_interval\": %d,\n", g_config.ntp_interval);
     fprintf(fp, "  \"timezone\": \"%s\",\n", g_config.timezone);
     fprintf(fp, "  \"serial_dev\": \"%s\",\n",
             g_config.serial_dev[0] ? g_config.serial_dev : "/dev/ttyAS0");
@@ -278,17 +274,10 @@ static int config_load_from_file(void)
                 if (colon) { *colon = '\0'; port = atoi(colon + 1); }
                 snprintf(g_config.syslog_addr[2], sizeof(g_config.syslog_addr[2]), "%s:%d", tmp, port);
             }
-        } else if (strncmp(p, "\"ntp_server\"", 12) == 0) {
-            sscanf(p, "\"syslog_1\": \"%[^\"]\"", g_config.syslog_addr[0]);
         } else if (strncmp(p, "\"syslog_2\"", 10) == 0) {
             sscanf(p, "\"syslog_2\": \"%[^\"]\"", g_config.syslog_addr[1]);
         } else if (strncmp(p, "\"syslog_3\"", 10) == 0) {
             sscanf(p, "\"syslog_3\": \"%[^\"]\"", g_config.syslog_addr[2]);
-        } else if (strncmp(p, "\"ntp_server\"", 12) == 0) {
-            sscanf(p, "\"ntp_server\": \"%[^\"]\"", g_config.ntp_server);
-        } else if (strncmp(p, "\"ntp_interval\"", 14) == 0) {
-            sscanf(p, "\"ntp_interval\": %d", &g_config.ntp_interval);
-            if (g_config.ntp_interval <= 0) g_config.ntp_interval = 600;
         } else if (strncmp(p, "\"timezone\"", 9) == 0) {
             sscanf(p, "\"timezone\": \"%[^\"]\"", g_config.timezone);
         } else if (strncmp(p, "\"serial_dev\"", 12) == 0) {
@@ -496,21 +485,6 @@ int xg_config_set_syslog(int idx, const char *addr, int port)
     pthread_mutex_lock(&g_config_mutex);
     snprintf(g_config.syslog_addr[idx], sizeof(g_config.syslog_addr[idx]),
              "%s:%d", addr, port);
-    pthread_mutex_unlock(&g_config_mutex);
-    return XG_OK;
-}
-
-/**
- * @brief 设置NTP服务器
- */
-int xg_config_set_ntp(const char *server)
-{
-    if (!server) {
-        return XG_ERR_INVALID_PARAM;
-    }
-
-    pthread_mutex_lock(&g_config_mutex);
-    XG_STRCPY(g_config.ntp_server, server);
     pthread_mutex_unlock(&g_config_mutex);
     return XG_OK;
 }
@@ -742,7 +716,7 @@ static pthread_mutex_t g_user_mutex = PTHREAD_MUTEX_INITIALIZER;
  */
 static int password_hash(const char *password, char *hash_out, int hash_len)
 {
-    if (!password || !hash_out || hash_len < 80) {
+    if (!password || !hash_out || hash_len < XG_MAX_PASSWORD_LEN) {
         return -1;
     }
 
@@ -788,7 +762,6 @@ int xg_config_load_users(void)
         g_user_count = 2;
         pthread_mutex_unlock(&g_user_mutex);
         printf("[Config] No user file found, creating default: root(priv=15), operator(priv=5)\n");
-        return xg_config_save_users();
         return xg_config_save_users();  /* 写入文件 */
     }
 
@@ -953,7 +926,7 @@ int xg_config_del_user(const char *username)
         }
     }
     pthread_mutex_unlock(&g_user_mutex);
-    return -1;
+    return -8;
 }
 
 int xg_config_reset_user(const char *username)

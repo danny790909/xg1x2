@@ -70,18 +70,8 @@ int xg_biz_ntp_sync(void);
 int xg_biz_ntp_get_info(xg_ntp_info_t *info);
 
 /**
- * @brief 设置 NTP 服务器
- */
-int xg_biz_ntp_set_server(const char *server);
-
-/**
  * @brief 设置时区
  */
 int xg_biz_ntp_set_timezone(const char *tz);
-
-/**
- * @brief 启用/禁用 NTP
- */
-int xg_biz_ntp_enable(int enable);
 
 #endif /* _XG1X2_BIZ_H_ */

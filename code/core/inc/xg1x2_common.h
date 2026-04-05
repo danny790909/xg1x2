@@ -150,10 +150,7 @@
 #define XG_CMD_PASSWORD_CHECK 7002
 #define XG_CMD_NTP_SYNC       8001
 #define XG_CMD_NTP_GET_INFO   8002
-#define XG_CMD_NTP_SET_SERVER 8003
-#define XG_CMD_NTP_SET_INTERVAL 8004
-#define XG_CMD_NTP_ENABLE     8005
-#define XG_CMD_NTP_SET_TIMEZONE 8006
+#define XG_CMD_NTP_SET_TIMEZONE 8003
 #define XG_CMD_SYSLOG_GET     8007   /* 获取 syslog 服务器配置 */
 #define XG_CMD_SYSLOG_SET     8008   /* 设置 syslog 服务器配置 */
 #define XG_CMD_USER_LOGIN     7011   /* username+password 登录验证 */
@@ -197,8 +194,6 @@ typedef struct {
     int         snmp_trap_port;
     char        syslog_addr[3][64];
     int         syslog_port;
-    char        ntp_server[64];
-    int         ntp_interval;    /* NTP 同步间隔（秒），默认600 */
     char        timezone[32];
     char        serial_dev[64];   /* 串口CLI设备路径，默认/dev/ttyAS0 */
     char        reserved[192];

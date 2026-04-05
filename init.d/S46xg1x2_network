@@ -1,0 +1,181 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          xg1x2-network
+# Required-Start:    $local_fs
+# Required-Stop:
+# Default-Start:     2 3 4 5
+# Default-Stop:
+# Short-Description: Configure eth0 MAC/IP/hostname for XG1X2
+# 删除原来的S40network、S41dhcpcd、S40eth0_mac_address、S98xg1x2
+### END INIT INFO
+
+CONFIG_FILE="/mnt/UDISK/xg1x2/param/config.json"
+ETH0_MAC_SOURCE="/etc/eth0_mac_address"
+
+# ============================================================
+# 设置 MAC 地址（UBoot env → 文件兜底 → 内核）
+# ============================================================
+set_mac() {
+    ETH0_MAC=""
+    if command -v fw_printenv >/dev/null 2>&1; then
+        ETH0_MAC=$(fw_printenv ethaddr 2>/dev/null | cut -d= -f2 | tr -d ' ')
+    fi
+    if [ -z "$ETH0_MAC" ] && [ -f "$ETH0_MAC_SOURCE" ]; then
+        ETH0_MAC=$(cat "$ETH0_MAC_SOURCE")
+    fi
+    if [ -z "$ETH0_MAC" ]; then
+        ETH0_MAC=$(cat /sys/class/net/eth0/address 2>/dev/null)
+    fi
+
+    if [ -n "$ETH0_MAC" ]; then
+        echo "[S40] Setting eth0 MAC: $ETH0_MAC"
+        ip link set eth0 address "$ETH0_MAC" 2>/dev/null || \
+            ifconfig eth0 hw ether "$ETH0_MAC" 2>/dev/null || \
+            echo "[S40] Failed to set MAC"
+        echo "$ETH0_MAC" > "$ETH0_MAC_SOURCE"
+    else
+        echo "[S40] No MAC address available"
+    fi
+}
+
+# ============================================================
+# 从 config.json 读取网络参数和主机名
+# ============================================================
+get_config() {
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo "[S40] Config file not found: $CONFIG_FILE"
+        DEV_IP=""
+        DEV_MASK=""
+        DEV_GW=""
+        DEV_HOSTNAME="XG1X2"
+        return
+    fi
+
+    DEV_IP=$(grep '"ip"' "$CONFIG_FILE" | cut -d'"' -f4)
+    DEV_MASK=$(grep '"netmask"' "$CONFIG_FILE" | cut -d'"' -f4)
+    DEV_GW=$(grep '"gateway"' "$CONFIG_FILE" | cut -d'"' -f4)
+    DEV_HOSTNAME=$(grep '"hostname"' "$CONFIG_FILE" | cut -d'"' -f4)
+
+    # 如果参数为空也视为未配置
+    DEV_IP=$(echo "$DEV_IP" | tr -d ' ')
+    DEV_MASK=$(echo "$DEV_MASK" | tr -d ' ')
+    DEV_GW=$(echo "$DEV_GW" | tr -d ' ')
+    DEV_HOSTNAME=$(echo "$DEV_HOSTNAME" | tr -d ' ')
+}
+
+# ============================================================
+# 启动 DHCP 客户端
+# ============================================================
+start_dhcp() {
+    echo "[S40] No static IP configured, starting DHCP..."
+    killall udhcpc dhcpcd 2>/dev/null
+    udhcpc -i eth0 -s /bin/true > /dev/null 2>&1 &
+    echo "[S40] DHCP started (udhcpc)"
+}
+
+# ============================================================
+# 设置静态 IP
+# ============================================================
+set_static_ip() {
+    echo "[S40] Setting static IP: $DEV_IP/$DEV_MASK gateway=$DEV_GW"
+
+    # 停止 DHCP 客户端
+    killall udhcpc dhcpcd 2>/dev/null
+    if [ -f /etc/rc.local ]; then
+        sed -i '/udhcpc/d' /etc/rc.local 2>/dev/null
+    fi
+
+    # 清空现有配置
+    ip addr flush dev eth0 2>/dev/null || true
+
+    # 启动 eth0 并设置静态 IP
+    ip link set eth0 up 2>/dev/null || ifconfig eth0 up 2>/dev/null
+    ip addr add "$DEV_IP/$DEV_MASK" dev eth0 2>/dev/null || \
+        ifconfig eth0 "$DEV_IP" netmask "$DEV_MASK" 2>/dev/null
+
+    # 设置网关
+    ip route del default 2>/dev/null || true
+    if [ -n "$DEV_GW" ]; then
+        ip route add default via "$DEV_GW" dev eth0 2>/dev/null || \
+            route add default gw "$DEV_GW" eth0 2>/dev/null || true
+    fi
+
+    echo "[S40] Static IP configured"
+}
+
+# ============================================================
+# 设置主机名
+# ============================================================
+set_hostname() {
+    DEV_HOSTNAME=${DEV_HOSTNAME:-XG1X2}
+    echo "[S40] Setting hostname: $DEV_HOSTNAME"
+    hostname "$DEV_HOSTNAME"
+    echo "$DEV_HOSTNAME" > /etc/hostname
+    sed -i "s/127.0.1.1.*/127.0.1.1\t$DEV_HOSTNAME/" /etc/hosts 2>/dev/null || true
+}
+
+# ============================================================
+# 验证配置
+# ============================================================
+show_status() {
+    echo "[S40] Eth0 status:"
+    ip addr show eth0 2>/dev/null | grep -E "inet |link/ether" || \
+        ifconfig eth0 2>/dev/null | grep -E "inet |HWaddr"
+    echo "[S40] Route:"
+    ip route 2>/dev/null | grep default || route -n 2>/dev/null | grep "0.0.0.0"
+    echo "[S40] Hostname: $(hostname)"
+}
+
+# ============================================================
+# 主流程
+# ============================================================
+start() {
+    echo "[S40] Starting XG1X2 network configuration..."
+
+    # 1. 设置 MAC
+    set_mac
+
+    # 2. 读取配置
+    get_config
+
+    # 3. 应用主机名
+    set_hostname
+
+    # 4. 根据配置决定 IP 方式
+    if [ -z "$DEV_IP" ] || [ -z "$DEV_MASK" ] || [ -z "$DEV_GW" ]; then
+        # 配置为空 → 启动 DHCP
+        start_dhcp
+    else
+        # 有完整配置 → 静态 IP
+        set_static_ip
+    fi
+
+    # 5. 等待网络稳定后显示状态
+    sleep 1
+    show_status
+    echo "[S40] XG1X2 network configuration done."
+}
+
+stop() {
+    echo "[S40] Network stop not implemented."
+}
+
+case "$1" in
+  start)
+    start
+    ;;
+  stop)
+    stop
+    ;;
+  restart|reload)
+    stop
+    sleep 1
+    start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}" >&2
+    exit 1
+    ;;
+esac
+
+exit 0

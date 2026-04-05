@@ -973,7 +973,7 @@ static int cli_read_line_echo(int fd, char *buf, int max_len)
 /**
  * @brief 从 fd 读取一行（无回显，用于密码）
  */
-static int cli_read_line_noecho(int fd, char *buf, int max_len)
+int cli_read_line_noecho(int fd, char *buf, int max_len)
 {
     int n = 0;
     char c;
@@ -1175,7 +1175,6 @@ static void cli_show_help(xg_cli_context_t *ctx)
         cli_printf(ctx, "  display optical-switch status      Show optical switch\r\n");
         cli_printf(ctx, "  display logging [page]            Show logs (1=latest, max 120)\r\n");
         cli_printf(ctx, "  display ntp                       Show NTP status\r\n");
-        cli_printf(ctx, "  ntp sync                          Trigger NTP sync now\r\n");
         cli_printf(ctx, "  display vlan                      Show VLAN configuration\r\n");
         cli_printf(ctx, "  show users                        Show local user accounts\r\n");
         cli_printf(ctx, "\r\n  === Upgrade ===\r\n");
@@ -1216,12 +1215,9 @@ static void cli_show_help(xg_cli_context_t *ctx)
         cli_printf(ctx, "\r\n  === System ===\r\n");
         cli_printf(ctx, "  hostname <name>                    Set hostname\r\n");
         cli_printf(ctx, "  privilege password [<pwd>]        Set privilege password\r\n");
-        cli_printf(ctx, "\r\n  === NTP / Clock ===\r\n");
-        cli_printf(ctx, "  ntp server <address>              Set NTP server\r\n");
-        cli_printf(ctx, "  ntp interval <seconds>            Set sync interval\r\n");
-        cli_printf(ctx, "  no ntp interval                   Reset interval to default (600s)\r\n");
-        cli_printf(ctx, "  ntp enable                         Enable NTP sync\r\n");
-        cli_printf(ctx, "  no ntp enable                     Disable NTP sync\r\n");
+        cli_printf(ctx, "  username <name> privilege <0-15> secret <pwd>  Add/modify user\r\n");
+        cli_printf(ctx, "  no username <name>                 Delete user\r\n");
+        cli_printf(ctx, "\r\n  === Clock ===\r\n");
         cli_printf(ctx, "  clock timezone <tz>               Set timezone (e.g. Asia/Tokyo)\r\n");
         cli_printf(ctx, "\r\n  === VLAN ===\r\n");
         cli_printf(ctx, "  vlan <vid>                         Create VLAN (1-4094)\r\n");
@@ -1560,18 +1556,6 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                         }
                     }
                 }
-                /* NTP server */
-                memset(val_buf, 0, sizeof(val_buf));
-                call_core(XG_CMD_CONFIG_GET, "ntp", 3, val_buf, sizeof(val_buf));
-                if (val_buf[0]) {
-                    cli_printf(ctx, "ntp server %s\r\n", val_buf);
-                }
-                /* NTP interval */
-                memset(val_buf, 0, sizeof(val_buf));
-                call_core(XG_CMD_CONFIG_GET, "ntp_interval", 12, val_buf, sizeof(val_buf));
-                if (val_buf[0]) {
-                    cli_printf(ctx, "ntp interval %s\r\n", val_buf);
-                }
                 /* Timezone */
                 memset(val_buf, 0, sizeof(val_buf));
                 call_core(XG_CMD_CONFIG_GET, "timezone", 8, val_buf, sizeof(val_buf));
@@ -1738,36 +1722,6 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                                 }
                             }
                         }
-                        /* ntp_server */
-                        {
-                            const char *field = "\"ntp_server\"";
-                            char *p = strstr(content, field);
-                            if (p) {
-                                char *q = p + strlen(field);
-                                while (*q && (*q == ':' || *q == ' ' || *q == '"')) q++;
-                                char *end = q; while (*end && *end != '"' && *end != ',') end++;
-                                int len = end - q;
-                                if (len > 0 && len < (int)sizeof(val)) {
-                                    memcpy(val, q, len); val[len] = '\0';
-                                    cli_printf(ctx, "ntp server %s\r\n", val);
-                                }
-                            }
-                        }
-                        /* ntp_interval */
-                        {
-                            const char *field = "\"ntp_interval\"";
-                            char *p = strstr(content, field);
-                            if (p) {
-                                char *q = p + strlen(field);
-                                while (*q && (*q == ':' || *q == ' ')) q++;
-                                char *end = q; while (*end && *end != ',' && *end != '\n') end++;
-                                int len = end - q;
-                                if (len > 0 && len < (int)sizeof(val)) {
-                                    memcpy(val, q, len); val[len] = '\0';
-                                    cli_printf(ctx, "ntp interval %s\r\n", val);
-                                }
-                            }
-                        }
                         /* timezone */
                         {
                             const char *field = "\"timezone\"";
@@ -1866,24 +1820,6 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             char _rbuf[64] = {0}; int _rlen = 64; call_core(XG_CMD_NTP_SYNC, NULL, 0, _rbuf, _rlen);
             cli_printf(ctx, "(Check status with 'display ntp' after a few seconds)\r\n\r\n");
             cli_write_log(ctx, "ntp sync");
-        } else if (strcmp(cmd, "ntp") == 0 && wc >= 3 &&
-                   strcmp(words[1], "interval") == 0) {
-            /* ntp interval <seconds> */
-            int interval = atoi(words[2]);
-            if (interval <= 0) {
-                cli_printf(ctx, "\r\n%% Invalid interval. Must be > 0 seconds.\r\n\r\n");
-            } else {
-                int idata = interval;
-                call_core(XG_CMD_NTP_SET_INTERVAL, (char*)&idata, sizeof(idata), NULL, 0);
-                cli_printf(ctx, "\r\nNTP sync interval set to %d seconds.\r\n\r\n", interval);
-            }
-        } else if (strcmp(cmd, "no") == 0 && wc >= 3 &&
-                   strcmp(words[1], "ntp") == 0 &&
-                   strcmp(words[2], "interval") == 0) {
-            /* no ntp interval - reset to default 600s */
-            int idata = 600;
-            call_core(XG_CMD_NTP_SET_INTERVAL, (char*)&idata, sizeof(idata), NULL, 0);
-            cli_printf(ctx, "\r\nNTP sync interval reset to 600 seconds.\r\n\r\n");
         } else if (strcmp(cmd, "delete") == 0 && wc >= 2 &&
                    (strcmp(words[1], "startup-configuration") == 0 ||
                     strcmp(words[1], "startup-config") == 0)) {
@@ -2026,43 +1962,30 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             cli_write_log(ctx, cmd_copy);
         } else if (strcmp(cmd, "username") == 0 && wc >= 2) {
             /* username <name> privilege <level> secret <password>
-             * no username <name> */
-            if (strcmp(words[1], "no") == 0 && wc >= 3) {
-                /* no username <name> */
-                const char *uname = words[2];
-                char data[64];
-                int dlen = snprintf(data, sizeof(data), "%s", uname);
+             * no username <name> - 配置模式下操作，见 config 模式分支 */
+            if (wc < 6 || strcmp(words[2], "privilege") != 0 ||
+                strcmp(words[4], "secret") != 0) {
+                cli_printf(ctx, "\r\n%% Usage: username <name> privilege <0-15> secret <password>\r\n");
+                cli_printf(ctx, "       (Use 'configure terminal' first)\r\n\r\n");
+            } else {
+                const char *uname = words[1];
+                int priv = atoi(words[3]);
+                const char *pwd = words[5];
+                char data[256];
+                int ulen = strlen(uname);
+                int plen = strlen(pwd);
+                memcpy(data, uname, ulen);
+                data[ulen] = '\0';
+                memcpy(data + ulen + 1, pwd, plen);
+                data[ulen + 1 + plen] = '\0';
+                data[ulen + 1 + plen + 1] = (char)(priv & 0xFF);
+                data[ulen + 1 + plen + 2] = '\0';
                 char rsp[64];
                 uint32_t rlen = sizeof(rsp);
-                int r = call_core(XG_CMD_USER_DEL, data, dlen + 1, rsp, rlen);
-                cli_printf(ctx, "\r\n%s\r\n\r\n", rsp);
-                cli_write_log(ctx, "no username *");
-            } else {
-                /* username <name> privilege <level> secret <password> */
-                if (wc < 6 || strcmp(words[2], "privilege") != 0 ||
-                    strcmp(words[4], "secret") != 0) {
-                    cli_printf(ctx, "\r\n%% Usage: username <name> privilege <0-15> secret <password>\r\n");
-                    cli_printf(ctx, "       no username <name>\r\n\r\n");
-                } else {
-                    const char *uname = words[1];
-                    int priv = atoi(words[3]);
-                    const char *pwd = words[5];
-                    char data[256];
-                    int ulen = strlen(uname);
-                    int plen = strlen(pwd);
-                    memcpy(data, uname, ulen);
-                    data[ulen] = '\0';
-                    memcpy(data + ulen + 1, pwd, plen);
-                    data[ulen + 1 + plen] = '\0';
-                    data[ulen + 1 + plen + 1] = (char)(priv & 0xFF);
-                    data[ulen + 1 + plen + 2] = '\0';
-                    char rsp[64];
-                    uint32_t rlen = sizeof(rsp);
-                    int r = call_core(XG_CMD_USER_ADD, data,
-                                     ulen + 1 + plen + 1 + 1 + 1, rsp, rlen);
-                    cli_printf(ctx, "\r\n%s\r\n", rsp);
-                    cli_write_log(ctx, "username *");
-                }
+                int r = call_core(XG_CMD_USER_ADD, data,
+                                 ulen + 1 + plen + 1 + 1 + 1, rsp, rlen);
+                cli_printf(ctx, "\r\n%s\r\n", rsp);
+                cli_write_log(ctx, "username *");
             }
         } else if (strcmp(cmd, "display") == 0 || strcmp(cmd, "show") == 0) {
             if (wc < 2) {
@@ -2205,32 +2128,6 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             call_core(XG_CMD_CONFIG_SET, data, len + 1, NULL, 0);
             cli_printf(ctx, "\r\nIP address set to %s/%s\r\n\r\n", words[2], words[3]);
             cli_write_log(ctx, cmd_copy);
-        } else if (strcmp(cmd, "ntp") == 0 && wc >= 3 &&
-                   strcmp(words[1], "server") == 0) {
-            /* ntp server <address> */
-            char data[256];
-            int len = snprintf(data, sizeof(data), "%s", words[2]);
-            call_core(XG_CMD_NTP_SET_SERVER, data, len + 1, NULL, 0);
-            /* 同时写配置文件 */
-            memset(data, 0, sizeof(data));
-            len = snprintf(data, sizeof(data), "ntp%c%s", '\0', words[2]);
-            call_core(XG_CMD_CONFIG_SET, data, len + 1, NULL, 0);
-            cli_printf(ctx, "\r\nNTP server set to %s\r\n", words[2]);
-            cli_printf(ctx, "Use 'ntp sync' to synchronize now.\r\n\r\n");
-            cli_write_log(ctx, cmd_copy);
-        } else if (strcmp(cmd, "ntp") == 0 && wc >= 2 &&
-                   strcmp(words[1], "enable") == 0) {
-            int en = 1;
-            call_core(XG_CMD_NTP_ENABLE, (char*)&en, sizeof(en), NULL, 0);
-            cli_printf(ctx, "\r\nNTP enabled\r\n\r\n");
-            cli_write_log(ctx, "ntp enable");
-        } else if (strcmp(cmd, "no") == 0 && wc >= 3 &&
-                   strcmp(words[1], "ntp") == 0 &&
-                   strcmp(words[2], "enable") == 0) {
-            int en = 0;
-            call_core(XG_CMD_NTP_ENABLE, (char*)&en, sizeof(en), NULL, 0);
-            cli_printf(ctx, "\r\nNTP disabled\r\n\r\n");
-            cli_write_log(ctx, "no ntp enable");
         } else if (strcmp(cmd, "clock") == 0 && wc >= 3 &&
                    strcmp(words[1], "timezone") == 0) {
             /* clock timezone <tz> - e.g. Asia/Tokyo, UTC */
@@ -2377,6 +2274,16 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                     cli_printf(ctx, "\r\n%% Failed to create VLAN %d\r\n\r\n", vid);
                 }
             }
+        } else if (strcmp(cmd, "no") == 0 && wc >= 3 && strcmp(words[1], "username") == 0) {
+            /* no username <name> - 删除用户 */
+            const char *uname = words[2];
+            char data[64];
+            int dlen = snprintf(data, sizeof(data), "%s", uname);
+            char rsp[64];
+            uint32_t rlen = sizeof(rsp);
+            call_core(XG_CMD_USER_DEL, data, dlen + 1, rsp, rlen);
+            cli_printf(ctx, "\r\n%s\r\n\r\n", rsp);
+            cli_write_log(ctx, "no username *");
         } else if (strcmp(cmd, "no") == 0 && wc >= 3 && strcmp(words[1], "vlan") == 0) {
             /* no vlan <vid> - 删除 VLAN */
             uint16_t vid = (uint16_t)atoi(words[2]);

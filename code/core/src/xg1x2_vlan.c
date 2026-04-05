@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include <errno.h>
 
@@ -371,7 +372,7 @@ int xg_vlan_set_port(int port, uint8_t vid, uint8_t mode)
  * 通过 ip link 命令操作 VLAN 接口
  *==============================================*/
 
-#ifdef ARCH_ARM
+#ifdef XG_ARCH_ARM
 
 #include <unistd.h>
 #include <sys/wait.h>
@@ -409,15 +410,20 @@ int xg_vlan_apply(void)
         if (!e->active) continue;
 
         char ifname[32] = "mgmt0";  /* 管理端口作为父接口 */
+        char vlan_ifname[64];
+        snprintf(vlan_ifname, sizeof(vlan_ifname), "%s.%d", ifname, e->vid);
 
-        /* 创建 VLAN 接口: ip link add link mgmt0 name mgmt0.N type vlan id N */
-        run_ip_cmd("ip link add link %s name %s.%d type vlan id %d",
-                    ifname, ifname, e->vid, e->vid);
-
-        /* 设置 UP: ip link set mgmt0.N up */
-        run_ip_cmd("ip link set %s.%d up", ifname, e->vid);
-
-        /* 设置 IP (如果有): 这里只设置接口 UP，IP 由 interface mgmt 0 配置决定 */
+        /* 检查接口是否已存在，避免重复创建产生 error log */
+        char check_cmd[128];
+        snprintf(check_cmd, sizeof(check_cmd), "ip link show %s > /dev/null 2>&1", vlan_ifname);
+        if (system(check_cmd) != 0) {
+            /* 接口不存在，创建并 UP */
+            run_ip_cmd("ip link add link %s name %s type vlan id %d", ifname, vlan_ifname, e->vid);
+            run_ip_cmd("ip link set %s up", vlan_ifname);
+        } else {
+            /* 接口已存在，只确保 UP */
+            run_ip_cmd("ip link set %s up", vlan_ifname);
+        }
     }
 
     pthread_mutex_unlock(&g_vlan_mutex);
@@ -428,16 +434,13 @@ int xg_vlan_apply(void)
 
 int xg_vlan_apply(void)
 {
-    /* x86 模式下不操作真实网络接口，只记录配置 */
+    /* x86 模式下不操作真实网络接口 */
     pthread_mutex_lock(&g_vlan_mutex);
-    xg_log(XG_LOG_INFO, LOG_SOURCE_CONFIG,
-           "VLAN apply (x86 simulation): %d VLANs, %d enabled",
-           g_vlan.num_vlans, g_vlan.enabled);
     pthread_mutex_unlock(&g_vlan_mutex);
     return XG_OK;
 }
 
-#endif  /* ARCH_ARM */
+#endif  /* XG_ARCH_ARM */
 
 /*==============================================
  * 业务层接口

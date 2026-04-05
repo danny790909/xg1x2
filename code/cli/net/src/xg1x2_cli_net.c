@@ -176,6 +176,63 @@ static void shell_mode(void)
     printf("Version: " XG1X2_VERSION_STR "\r\n");
     printf("Type 'help' for commands. Type 'exit' to quit.\r\n\r\n");
 
+    /* === SSH 登录流程（参考 client_handler，与 Telnet 行为一致）=== */
+    char username[64] = {0};
+    char password[64] = {0};
+
+    /* 读用户名（TTY 回显） */
+    printf("Username: ");
+    fflush(stdout);
+    if (fgets(username, sizeof(username), stdin) == NULL) {
+        xg_cli_deinit(&ctx);
+        return;
+    }
+    username[strcspn(username, "\r\n")] = '\0';
+    printf("\r\n");
+
+    /* 读密码（TTY 无回显） */
+    printf("Password: ");
+    fflush(stdout);
+    if (cli_read_line_noecho(STDIN_FILENO, password, sizeof(password)) <= 0) {
+        memset(password, 0, sizeof(password));
+        xg_cli_deinit(&ctx);
+        return;
+    }
+    printf("\r\n");
+
+    /* UDS 验证 */
+    int ulen = strlen(username);
+    int plen = strlen(password);
+    char data[256];
+    memcpy(data, username, ulen);
+    data[ulen] = '\0';
+    memcpy(data + ulen + 1, password, plen);
+    data[ulen + 1 + plen] = '\0';
+
+    char rsp[128] = {0};
+    uint32_t rlen = sizeof(rsp);
+    int login_ret = call_core(XG_CMD_USER_LOGIN, data, ulen + 1 + plen + 1, rsp, rlen);
+
+    memset(password, 0, sizeof(password));  /* 及时清零 */
+
+    if (login_ret == XG_OK && strncmp(rsp, "LOGIN_OK:", 9) == 0) {
+        /* 解析权限和用户名 */
+        char *p = rsp + 9;
+        ctx.priv_level = atoi(p);
+        p = strchr(p, ':');
+        if (p) {
+            p++;
+            strncpy(ctx.cli_user, p, sizeof(ctx.cli_user) - 1);
+        }
+        xg_cli_set_prompt(&ctx);
+        printf("%% Login successful. Privilege level: %d\r\n\r\n", ctx.priv_level);
+    } else {
+        printf("\r\n%% Access denied.\r\n");
+        xg_cli_deinit(&ctx);
+        return;
+    }
+    /* === 登录流程结束 === */
+
     char line[256];
     while (g_running) {
         printf("%s", xg_cli_get_prompt(&ctx));
@@ -246,7 +303,15 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (shell || isatty(STDIN_FILENO)) {
+    /* -s: SSH ForceCommand 模式，直接进 shell_mode()
+     *    跳过后台 daemon 逻辑，避免 fork+exit 导致 SSH 连接断开 */
+    if (shell) {
+        shell_mode();
+        return 0;
+    }
+
+    /* 无 -s 时：交互终端(物理终端) 用 shell_mode()，否则进 Telnet daemon */
+    if (isatty(STDIN_FILENO)) {
         shell_mode();
         return 0;
     }

@@ -224,8 +224,6 @@ int xg_biz_config_set(const char *key, const char *value)
         return XG_ERR;
     } else if (strcmp(key, "timezone") == 0) {
         return xg_config_set_timezone(value);
-    } else if (strcmp(key, "ntp") == 0) {
-        return xg_config_set_ntp(value);
     }
 
     return XG_ERR_NOT_SUPPORTED;
@@ -272,10 +270,6 @@ int xg_biz_config_get(const char *key, char *value, int len)
         }
     } else if (strcmp(key, "timezone") == 0) {
         snprintf(value, len, "%s", cfg->timezone);
-    } else if (strcmp(key, "ntp") == 0) {
-        snprintf(value, len, "%s", cfg->ntp_server);
-    } else if (strcmp(key, "ntp_interval") == 0) {
-        snprintf(value, len, "%d", cfg->ntp_interval);
     } else {
         return XG_ERR_NOT_FOUND;
     }
@@ -343,18 +337,6 @@ int xg_biz_ntp_get_info(xg_ntp_info_t *info)
 
 
 /**
- * @brief 设置 NTP 服务器并立即同步
- */
-int xg_biz_ntp_set_server(const char *server)
-{
-    if (!server || !server[0]) return XG_ERR_INVALID_PARAM;
-    xg_ntp_set_server(server);
-    /* 同时更新配置 */
-    xg_config_set_ntp(server);
-    return XG_OK;
-}
-
-/**
  * @brief 设置时区
  */
 int xg_biz_ntp_set_timezone(const char *tz)
@@ -367,11 +349,4 @@ int xg_biz_ntp_set_timezone(const char *tz)
     return ret;
 }
 
-/**
- * @brief 启用/禁用 NTP
- */
-int xg_biz_ntp_enable(int enable)
-{
-    xg_ntp_enable(enable);
-    return XG_OK;
-}
+

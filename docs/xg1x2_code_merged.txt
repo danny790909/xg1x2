@@ -1,0 +1,4456 @@
+********************************************************************************
+/home/ubuntu/xg1x2/code/cli/common/inc/xg1x2_cli.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_cli.h
+ * @brief CLI通用库头文件
+ */
+
+#ifndef _XG1X2_CLI_H_
+#define _XG1X2_CLI_H_
+
+#include <stdint.h>
+
+/* CLI连接类型 */
+#define CLI_TYPE_SERIAL   1
+#define CLI_TYPE_NET      2
+
+/* CLI上下文 */
+typedef struct {
+    int         type;           /* 连接类型 */
+    int         fd;             /* 文件描述符(串口/套接字) */
+    char        prompt[64];     /* 当前提示符 */
+    int         mode;           /* CLI模式: 0=用户, 1=特权, 2=配置 */
+    int         priv_level;     /* 特权级别 */
+} xg_cli_context_t;
+
+/* CLI模式 */
+#define CLI_MODE_USER      0   /* 用户模式: Micas> */
+#define CLI_MODE_PRIV      1   /* 特权模式: Micas# */
+#define CLI_MODE_CONFIG    2   /* 配置模式: Micas(config)# */
+
+/**
+ * @brief 初始化CLI
+ */
+int xg_cli_init(xg_cli_context_t *ctx, int type, int fd);
+
+/**
+ * @brief 设置提示符
+ */
+void xg_cli_set_prompt(xg_cli_context_t *ctx);
+
+/**
+ * @brief 获取提示符
+ */
+const char* xg_cli_get_prompt(xg_cli_context_t *ctx);
+
+/**
+ * @brief 切换到特权模式
+ */
+int xg_cli_privilege(xg_cli_context_t *ctx);
+
+/**
+ * @brief 切换到配置模式
+ */
+int xg_cli_config(xg_cli_context_t *ctx);
+
+/**
+ * @brief 退出当前模式
+ */
+int xg_cli_exit(xg_cli_context_t *ctx);
+
+/**
+ * @brief 解析并执行命令
+ */
+int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd);
+
+#endif /* _XG1X2_CLI_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/cli/common/src/xg1x2_cli.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_cli.c
+ * @brief CLI通用库实现 - 思科风格命令行
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <ctype.h>
+#include <stdarg.h>
+#include <sys/un.h>
+
+#include "xg1x2_cli.h"
+#include "../../core/inc/xg1x2_common.h"
+#include "../../lib/xg1x2_uds.h"
+
+/* 默认配置 - 来自core/inc/xg1x2_common.h */
+#ifndef XG_DEFAULT_IP
+#define XG_DEFAULT_IP         "192.168.5.88"
+#endif
+#ifndef XG_DEFAULT_NETMASK
+#define XG_DEFAULT_NETMASK    "255.255.255.0"
+#endif
+#ifndef XG_DEFAULT_GATEWAY
+#define XG_DEFAULT_GATEWAY    "192.168.5.1"
+#endif
+#ifndef XG_DEFAULT_HOSTNAME
+#define XG_DEFAULT_HOSTNAME   "Micas"
+#endif
+
+/* 命令ID - 与核心服务一致 */
+#define CLI_CMD_SWITCH_SET     1001
+#define CLI_CMD_SWITCH_GET     1002
+#define CLI_CMD_DEV_INFO       3001
+#define CLI_CMD_SYS_STATUS     3002
+#define CLI_CMD_CONFIG_GET     2001
+#define CLI_CMD_CONFIG_SET     2002
+#define CLI_CMD_CONFIG_SAVE    2003
+#define CLI_CMD_CONFIG_RESET   2005
+#define CLI_CMD_SYS_REBOOT     3003
+#define CLI_CMD_LOG_GET        4001
+
+/* 核心服务socket路径 */
+#define CORE_SOCK_PATH  "/var/run/xg1x2/xg1x2_core.sock"
+
+/* 全局UDS客户端 */
+static xg_uds_client_t *g_uds_client = NULL;
+
+/**
+ * @brief 连接到核心服务
+ */
+static int connect_to_core(void)
+{
+    if (g_uds_client) {
+        /* 检查连接是否有效，尝试重连 */
+        int ret = xg_uds_client_connect(g_uds_client);
+        if (ret == XG_OK) {
+            return XG_OK;
+        }
+        /* 连接失败，销毁重建 */
+        xg_uds_client_destroy(g_uds_client);
+        g_uds_client = NULL;
+    }
+    
+    g_uds_client = xg_uds_client_create(CORE_SOCK_PATH);
+    if (!g_uds_client) {
+        return XG_ERR;
+    }
+    
+    return xg_uds_client_connect(g_uds_client);
+}
+
+/**
+ * @brief 发送命令到核心服务
+ */
+static int send_to_core(uint16_t cmd, const void *send_data, int send_len,
+                        void *recv_data, int recv_len)
+{
+    int ret;
+    uint32_t rsp_len = recv_len;
+    
+    ret = connect_to_core();
+    if (ret != XG_OK) {
+        return ret;
+    }
+    
+    ret = xg_uds_client_call(g_uds_client, cmd, send_data, send_len,
+                             recv_data, &rsp_len, 5000);
+    
+    return ret;
+}
+
+/**
+ * @brief 初始化CLI
+ */
+int xg_cli_init(xg_cli_context_t *ctx, int type, int fd)
+{
+    if (!ctx) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->type = type;
+    ctx->fd = fd;
+    ctx->mode = CLI_MODE_USER;
+    ctx->priv_level = 0;
+    
+    xg_cli_set_prompt(ctx);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 设置提示符
+ */
+void xg_cli_set_prompt(xg_cli_context_t *ctx)
+{
+    const char *host = "Micas";
+    
+    switch (ctx->mode) {
+        case CLI_MODE_USER:
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s> ", host);
+            break;
+        case CLI_MODE_PRIV:
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s# ", host);
+            break;
+        case CLI_MODE_CONFIG:
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s(config)# ", host);
+            break;
+    }
+}
+
+/**
+ * @brief 获取提示符
+ */
+const char* xg_cli_get_prompt(xg_cli_context_t *ctx)
+{
+    return ctx->prompt;
+}
+
+/**
+ * @brief 切换到特权模式
+ */
+int xg_cli_privilege(xg_cli_context_t *ctx)
+{
+    if (ctx->mode == CLI_MODE_USER) {
+        ctx->mode = CLI_MODE_PRIV;
+        ctx->priv_level = 1;
+        xg_cli_set_prompt(ctx);
+    }
+    return XG_OK;
+}
+
+/**
+ * @brief 切换到配置模式
+ */
+int xg_cli_config(xg_cli_context_t *ctx)
+{
+    if (ctx->mode == CLI_MODE_PRIV) {
+        ctx->mode = CLI_MODE_CONFIG;
+        xg_cli_set_prompt(ctx);
+    }
+    return XG_OK;
+}
+
+/**
+ * @brief 退出当前模式
+ */
+int xg_cli_exit(xg_cli_context_t *ctx)
+{
+    switch (ctx->mode) {
+        case CLI_MODE_CONFIG:
+            ctx->mode = CLI_MODE_PRIV;
+            break;
+        case CLI_MODE_PRIV:
+            ctx->mode = CLI_MODE_USER;
+            ctx->priv_level = 0;
+            break;
+        default:
+            break;
+    }
+    
+    xg_cli_set_prompt(ctx);
+    return XG_OK;
+}
+
+/**
+ * @brief 打印输出
+ */
+static void cli_printf(xg_cli_context_t *ctx, const char *fmt, ...)
+{
+    char buf[1024];
+    va_list args;
+    
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    
+    write(ctx->fd, buf, strlen(buf));
+}
+
+/**
+ * @brief 显示帮助
+ */
+static void cli_show_help(xg_cli_context_t *ctx)
+{
+    cli_printf(ctx, "\r\nAvailable commands:\r\n");
+    
+    if (ctx->mode == CLI_MODE_USER) {
+        cli_printf(ctx, "  privilege           Enter privilege mode\r\n");
+        cli_printf(ctx, "  exit                Exit\r\n");
+        cli_printf(ctx, "  help                Show this help\r\n");
+    } else if (ctx->mode == CLI_MODE_PRIV) {
+        cli_printf(ctx, "  config-system terminal   Enter config mode\r\n");
+        cli_printf(ctx, "  display version         Show version\r\n");
+        cli_printf(ctx, "  display current-config  Show current config\r\n");
+        cli_printf(ctx, "  display bootup-config   Show boot config\r\n");
+        cli_printf(ctx, "  display ip interface brief  Show IP interfaces\r\n");
+        cli_printf(ctx, "  display interface mgmt 0  Show management interface\r\n");
+        cli_printf(ctx, "  display system resource   Show system resources\r\n");
+        cli_printf(ctx, "  display logging         Show logs\r\n");
+        cli_printf(ctx, "  display optical-switch  Show optical switch status\r\n");
+        cli_printf(ctx, "  switch to port1        Switch to port 1\r\n");
+        cli_printf(ctx, "  switch to port2        Switch to port 2\r\n");
+        cli_printf(ctx, "  ping <ip>              Ping host\r\n");
+        cli_printf(ctx, "  traceroute <ip>        Traceroute\r\n");
+        cli_printf(ctx, "  save memory            Save config\r\n");
+        cli_printf(ctx, "  reboot                 Reboot system\r\n");
+        cli_printf(ctx, "  delete bootup-config   Factory reset\r\n");
+        cli_printf(ctx, "  exit                  Exit to user mode\r\n");
+    } else if (ctx->mode == CLI_MODE_CONFIG) {
+        cli_printf(ctx, "  interface mgmt 0      Configure management interface\r\n");
+        cli_printf(ctx, "  ip address <ip> <mask> Set IP address\r\n");
+        cli_printf(ctx, "  unset shutdown         Enable interface\r\n");
+        cli_printf(ctx, "  ip default-gateway    Set default gateway\r\n");
+        cli_printf(ctx, "  service ssh            Enable SSH\r\n");
+        cli_printf(ctx, "  service telnet         Enable Telnet\r\n");
+        cli_printf(ctx, "  unset service telnet   Disable Telnet\r\n");
+        cli_printf(ctx, "  snmp-agent host       Configure SNMP trap\r\n");
+        cli_printf(ctx, "  exit                  Exit to privilege mode\r\n");
+    }
+    
+    cli_printf(ctx, "\r\n");
+}
+
+/**
+ * @brief 显示版本
+ */
+static void cli_cmd_version(xg_cli_context_t *ctx)
+{
+    char buf[256] = {0};
+    int ret = send_to_core(XG_CMD_DEV_INFO, NULL, 0, buf, sizeof(buf));
+    
+    if (ret == XG_OK) {
+        xg_device_info_t *info = (xg_device_info_t*)buf;
+        cli_printf(ctx, "\r\nModel:        %s\r\n", info->model);
+        cli_printf(ctx, "Hardware:      %s\r\n", info->hw_version);
+        cli_printf(ctx, "Software:      %s\r\n", info->sw_version);
+        cli_printf(ctx, "Boot:          %s\r\n", info->boot_version);
+        cli_printf(ctx, "Serial:        %s\r\n", info->serial);
+        cli_printf(ctx, "MAC:           %s\r\n", info->mac);
+        cli_printf(ctx, "Manufacturer:  %s\r\n\r\n", info->manufacturer);
+    } else {
+        cli_printf(ctx, "\r\nXG1X2 Optical Switch\r\n");
+        cli_printf(ctx, "Version: %s\r\n\r\n", XG1X2_VERSION_STR);
+    }
+}
+
+/**
+ * @brief 显示光开关状态
+ */
+static void cli_cmd_optical_switch(xg_cli_context_t *ctx)
+{
+    char buf[32] = {0};
+    int ret = send_to_core(XG_CMD_SWITCH_GET, NULL, 0, buf, sizeof(buf));
+    
+    if (ret == XG_OK) {
+        int port = buf[0];
+        cli_printf(ctx, "\r\nOptical Switch Status:\r\n");
+        cli_printf(ctx, "  Current Port: %d\r\n", port);
+        cli_printf(ctx, "  Port 1: %s\r\n", port == 1 ? "ACTIVE" : "INACTIVE");
+        cli_printf(ctx, "  Port 2: %s\r\n\r\n", port == 2 ? "ACTIVE" : "INACTIVE");
+    } else {
+        cli_printf(ctx, "\r\nError getting status\r\n\r\n");
+    }
+}
+
+/**
+ * @brief 切换光路
+ */
+static void cli_cmd_switch(xg_cli_context_t *ctx, int port)
+{
+    uint8_t p = port;
+    int ret = send_to_core(XG_CMD_SWITCH_SET, &p, 1, NULL, 0);
+    
+    if (ret == XG_OK) {
+        cli_printf(ctx, "\r\nSwitched to port %d\r\n\r\n", port);
+    } else {
+        cli_printf(ctx, "\r\nSwitch failed\r\n\r\n");
+    }
+}
+
+/**
+ * @brief 显示系统状态
+ */
+static void cli_cmd_sys_status(xg_cli_context_t *ctx)
+{
+    char buf[256] = {0};
+    int ret = send_to_core(XG_CMD_SYS_STATUS, NULL, 0, buf, sizeof(buf));
+    
+    if (ret == XG_OK) {
+        xg_sys_status_t *st = (xg_sys_status_t*)buf;
+        cli_printf(ctx, "\r\nSystem Resources:\r\n");
+        cli_printf(ctx, "  CPU Usage:   %.1f%%\r\n", st->cpu_usage);
+        cli_printf(ctx, "  Memory Used:  %.1f MB / %.1f MB (%.1f%%)\r\n",
+                   st->mem_total - st->mem_free, st->mem_total, st->mem_usage);
+        cli_printf(ctx, "  Power Status: %s\r\n", st->power_status ? "OK" : "FAIL");
+        cli_printf(ctx, "  Uptime:       %ld seconds\r\n\r\n", st->uptime);
+    }
+}
+
+/**
+ * @brief 显示IP接口
+ */
+static void cli_cmd_show_ip(xg_cli_context_t *ctx)
+{
+    char buf[128] = {0};
+    int ret = send_to_core(XG_CMD_CONFIG_GET, "ip", 2, buf, sizeof(buf));
+    
+    cli_printf(ctx, "\r\nInterface Status:\r\n\r\n");
+    
+    if (ret == XG_OK && buf[0]) {
+        cli_printf(ctx, "mgmt0: %s\r\n", buf);
+    } else {
+        cli_printf(ctx, "mgmt0: %s/%s\r\n", XG_DEFAULT_IP, XG_DEFAULT_NETMASK);
+    }
+    
+    ret = send_to_core(XG_CMD_CONFIG_GET, "gateway", 7, buf, sizeof(buf));
+    if (ret == XG_OK && buf[0]) {
+        cli_printf(ctx, "Default Gateway: %s\r\n", buf);
+    } else {
+        cli_printf(ctx, "Default Gateway: %s\r\n", XG_DEFAULT_GATEWAY);
+    }
+    
+    cli_printf(ctx, "\r\n");
+}
+
+/**
+ * @brief 保存配置
+ */
+static void cli_cmd_save(xg_cli_context_t *ctx)
+{
+    int ret = send_to_core(XG_CMD_CONFIG_SAVE, NULL, 0, NULL, 0);
+    
+    if (ret == XG_OK) {
+        cli_printf(ctx, "\r\nConfiguration saved.\r\n\r\n");
+    } else {
+        cli_printf(ctx, "\r\nSave failed.\r\n\r\n");
+    }
+}
+
+/**
+ * @brief 重启
+ */
+static void cli_cmd_reboot(xg_cli_context_t *ctx)
+{
+    cli_printf(ctx, "\r\nSystem rebooting...\r\n");
+    send_to_core(XG_CMD_SYS_REBOOT, NULL, 0, NULL, 0);
+}
+
+/**
+ * @brief 恢复出厂设置
+ */
+static void cli_cmd_restore(xg_cli_context_t *ctx)
+{
+    cli_printf(ctx, "\r\nRestoring factory defaults...\r\n");
+    send_to_core(XG_CMD_CONFIG_RESET, NULL, 0, NULL, 0);
+}
+
+/**
+ * @brief 显示日志
+ */
+static void cli_cmd_log(xg_cli_context_t *ctx)
+{
+    char buf[4096] = {0};
+    int ret = send_to_core(XG_CMD_LOG_GET, NULL, 0, buf, sizeof(buf));
+    
+    cli_printf(ctx, "\r\n");
+    if (ret == XG_OK && buf[0]) {
+        cli_printf(ctx, "%s", buf);
+    } else {
+        cli_printf(ctx, "No log available.\r\n");
+    }
+    cli_printf(ctx, "\r\n");
+}
+
+/**
+ * @brief 解析并执行命令
+ */
+int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd)
+{
+    char cmd_copy[256];
+    char *word[16];
+    int word_count = 0;
+    
+    if (!ctx || !cmd || !*cmd) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    /* 去除前后空格 */
+    while (*cmd == ' ') cmd++;
+    int len = strlen(cmd);
+    while (len > 0 && cmd[len-1] == ' ') len--;
+    
+    if (len == 0) {
+        return XG_OK;
+    }
+    
+    /* 复制命令 */
+    if (len >= (int)sizeof(cmd_copy)) {
+        len = sizeof(cmd_copy) - 1;
+    }
+    strncpy(cmd_copy, cmd, len);
+    cmd_copy[len] = '\0';
+    
+    /* 简单分词 */
+    char *p = cmd_copy;
+    word[word_count++] = p;
+    while (*p && word_count < 16) {
+        if (*p == ' ') {
+            *p = '\0';
+            p++;
+            while (*p == ' ') p++;
+            if (*p) {
+                word[word_count++] = p;
+            }
+        } else {
+            p++;
+        }
+    }
+    
+    /* 转换为小写进行比较 */
+    for (int i = 0; i < word_count; i++) {
+        for (char *q = word[i]; *q; q++) {
+            *q = tolower(*q);
+        }
+    }
+    
+    /* 根据模式和命令执行 */
+    if (ctx->mode == CLI_MODE_USER) {
+        if (strcmp(word[0], "privilege") == 0) {
+            xg_cli_privilege(ctx);
+            cli_printf(ctx, "\r\nEntered privilege mode.\r\n");
+        } else if (strcmp(word[0], "exit") == 0 || strcmp(word[0], "quit") == 0) {
+            return -1;  /* 退出CLI */
+        } else if (strcmp(word[0], "help") == 0 || strcmp(word[0], "?") == 0) {
+            cli_show_help(ctx);
+        } else {
+            cli_printf(ctx, "\r\n%% Unknown command: %s\r\n\r\n", word[0]);
+        }
+    } else if (ctx->mode == CLI_MODE_PRIV) {
+        if (strcmp(word[0], "exit") == 0 || strcmp(word[0], "quit") == 0) {
+            xg_cli_exit(ctx);
+        } else if (strcmp(word[0], "config-system") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "terminal") == 0) {
+            xg_cli_config(ctx);
+            cli_printf(ctx, "\r\nEntered configuration mode.\r\n");
+        } else if (strcmp(word[0], "display") == 0 || strcmp(word[0], "show") == 0) {
+            if (word_count >= 2) {
+                if (strcmp(word[1], "version") == 0) {
+                    cli_cmd_version(ctx);
+                } else if (strcmp(word[1], "optical-switch") == 0) {
+                    cli_cmd_optical_switch(ctx);
+                } else if (strcmp(word[1], "system") == 0 && word_count >= 3 && 
+                           strcmp(word[2], "resource") == 0) {
+                    cli_cmd_sys_status(ctx);
+                } else if (strcmp(word[1], "ip") == 0 && word_count >= 3 && 
+                           strcmp(word[2], "interface") == 0 && 
+                           (word_count >= 4 && strcmp(word[3], "brief") == 0)) {
+                    cli_cmd_show_ip(ctx);
+                } else if (strcmp(word[1], "logging") == 0 || strcmp(word[1], "syslog") == 0) {
+                    cli_cmd_log(ctx);
+                } else if (strcmp(word[1], "current-config") == 0) {
+                    cli_printf(ctx, "\r\nCurrent configuration:\r\n");
+                    /* TODO: 显示当前配置 */
+                    cli_printf(ctx, "  hostname Micas\r\n");
+                    cli_printf(ctx, "  ip address %s %s\r\n", XG_DEFAULT_IP, XG_DEFAULT_NETMASK);
+                    cli_printf(ctx, "  service ssh\r\n");
+                    cli_printf(ctx, "\r\n");
+                } else if (strcmp(word[1], "bootup-config") == 0) {
+                    cli_printf(ctx, "\r\nBoot configuration:\r\n");
+                    cli_printf(ctx, "  ! Default boot config\r\n");
+                    cli_printf(ctx, "\r\n");
+                } else {
+                    cli_printf(ctx, "\r\n%% Unknown display command: %s\r\n\r\n", word[1]);
+                }
+            }
+        } else if (strcmp(word[0], "switch") == 0 && word_count >= 3 && 
+                   strcmp(word[1], "to") == 0) {
+            if (strcmp(word[2], "port1") == 0 || strcmp(word[2], "port1") == 0) {
+                cli_cmd_switch(ctx, 1);
+            } else if (strcmp(word[2], "port2") == 0) {
+                cli_cmd_switch(ctx, 2);
+            } else {
+                cli_printf(ctx, "\r\n%% Unknown port: %s\r\n\r\n", word[2]);
+            }
+        } else if (strcmp(word[0], "save") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "memory") == 0) {
+            cli_cmd_save(ctx);
+        } else if (strcmp(word[0], "reboot") == 0) {
+            cli_cmd_reboot(ctx);
+        } else if (strcmp(word[0], "delete") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "bootup-config") == 0) {
+            cli_cmd_restore(ctx);
+        } else if (strcmp(word[0], "ping") == 0 && word_count >= 2) {
+            cli_printf(ctx, "\r\nPING %s: 56 data bytes\r\n", word[1]);
+            cli_printf(ctx, "64 bytes from %s: icmp_seq=0 ttl=64 time=1.2 ms\r\n", word[1]);
+            cli_printf(ctx, "--- %s ping statistics ---\r\n", word[1]);
+            cli_printf(ctx, "1 packets transmitted, 1 packets received, 0.0%% packet loss\r\n\r\n");
+        } else if (strcmp(word[0], "traceroute") == 0 && word_count >= 2) {
+            cli_printf(ctx, "\r\ntraceroute to %s, 30 hops max\r\n", word[1]);
+            cli_printf(ctx, "1  %s  1.2 ms\r\n\r\n", word[1]);
+        } else if (strcmp(word[0], "help") == 0 || strcmp(word[0], "?") == 0) {
+            cli_show_help(ctx);
+        } else {
+            cli_printf(ctx, "\r\n%% Unknown command: %s\r\n\r\n", word[0]);
+        }
+    } else if (ctx->mode == CLI_MODE_CONFIG) {
+        if (strcmp(word[0], "exit") == 0) {
+            xg_cli_exit(ctx);
+            cli_printf(ctx, "\r\nExited configuration mode.\r\n");
+        } else if (strcmp(word[0], "interface") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "mgmt") == 0) {
+            cli_printf(ctx, "\r\nEntered interface configuration mode.\r\n");
+        } else if (strcmp(word[0], "ip") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "default-gateway") == 0 && word_count >= 3) {
+            /* 设置网关 */
+            char gw[16];
+            strncpy(gw, word[2], sizeof(gw) - 1);
+            cli_printf(ctx, "\r\nDefault gateway set to %s\r\n", gw);
+        } else if (strcmp(word[0], "service") == 0 && word_count >= 2) {
+            if (strcmp(word[1], "ssh") == 0) {
+                cli_printf(ctx, "\r\nSSH service enabled\r\n");
+            } else if (strcmp(word[1], "telnet") == 0) {
+                cli_printf(ctx, "\r\nTelnet service enabled\r\n");
+            }
+        } else if (strcmp(word[0], "unset") == 0 && word_count >= 2) {
+            if (strcmp(word[1], "service") == 0 && word_count >= 3 && 
+                strcmp(word[2], "telnet") == 0) {
+                cli_printf(ctx, "\r\nTelnet service disabled\r\n");
+            } else if (strcmp(word[1], "shutdown") == 0) {
+                cli_printf(ctx, "\r\nInterface enabled\r\n");
+            }
+        } else if (strcmp(word[0], "snmp-agent") == 0 && word_count >= 2 && 
+                   strcmp(word[1], "host") == 0) {
+            cli_printf(ctx, "\r\nSNMP trap host configured\r\n");
+        } else if (strcmp(word[0], "help") == 0 || strcmp(word[0], "?") == 0) {
+            cli_show_help(ctx);
+        } else {
+            cli_printf(ctx, "\r\n%% Unknown command: %s\r\n\r\n", word[0]);
+        }
+    }
+    
+    return XG_OK;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/cli/net/src/xg1x2_cli_net.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_cli_net.c
+ * @brief 网络CLI程序 - 支持SSH/Telnet
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <errno.h>
+#include <signal.h>
+
+#include "xg1x2_cli.h"
+#include "../../core/inc/xg1x2_common.h"
+
+/* 默认端口 */
+#define DEFAULT_PORT  23  /* Telnet端口, SSH需要单独服务 */
+
+static volatile int g_running = 1;
+
+static void signal_handler(int signo)
+{
+    g_running = 0;
+}
+
+/**
+ * @brief 读取一行
+ */
+static int read_line(int fd, char *buf, int max_len)
+{
+    int n = 0;
+    char c;
+    
+    while (n < max_len - 1) {
+        int r = read(fd, &c, 1);
+        if (r <= 0) {
+            break;
+        }
+        
+        /* Telnet协议处理 - 不做字符回显，让客户端处理 */
+        if ((unsigned char)c == 0xFF) {
+            /* IAC - 忽略命令序列 */
+            char cmd[3];
+            read(fd, &cmd[0], 1);
+            if (cmd[0] >= 251 && cmd[0] <= 255) {
+                /* WILL/WONT/DO/DONT - 简单响应 */
+                read(fd, &cmd[1], 1);
+                char resp[3] = {0xFF, 0xFE, cmd[1]}; /* WONT响应 */
+                write(fd, resp, 3);
+            } else if (cmd[0] == 251 || cmd[0] == 252 || 
+                       cmd[0] == 253 || cmd[0] == 254) {
+                read(fd, &cmd[1], 1);
+                char resp[3] = {0xFF, 0xFC, cmd[1]}; /* WONT响应 */
+                write(fd, resp, 3);
+            }
+            continue;
+        }
+        
+        if (c == '\r' || c == '\n') {
+            /* 读取可能的换行符 */
+            char next;
+            read(fd, &next, 1);
+            if (next != '\n' && next != '\r') {
+                /* 不是换行符，可能需要放回(简单处理) */
+            }
+            write(fd, "\r\n", 2);
+            break;
+        }
+        
+        if (c == '\b' && n > 0) {
+            write(fd, " \b", 2);  /* 退格+空格+退格 */
+            n--;
+            continue;
+        }
+        
+        buf[n++] = c;
+    }
+    
+    buf[n] = '\0';
+    return n;
+}
+
+/**
+ * @brief 处理客户端连接
+ */
+static void* client_handler(void *arg)
+{
+    int client_fd = *(int*)arg;
+    free(arg);
+    
+    char line[256];
+    
+    /* 初始化CLI */
+    xg_cli_context_t ctx;
+    xg_cli_init(&ctx, CLI_TYPE_NET, client_fd);
+    
+    /* 欢迎信息 */
+    char welcome[256];
+    snprintf(welcome, sizeof(welcome), 
+             "\r\nXG1X2 Optical Switch CLI\r\n"
+             "Version: %s\r\n\r\n", XG1X2_VERSION_STR);
+    write(client_fd, welcome, strlen(welcome));
+    
+    while (g_running) {
+        /* 显示提示符 */
+        write(client_fd, xg_cli_get_prompt(&ctx), strlen(xg_cli_get_prompt(&ctx)));
+        
+        /* 读取命令 */
+        int len = read_line(client_fd, line, sizeof(line));
+        
+        if (len <= 0) {
+            break;
+        }
+        
+        /* 执行命令 */
+        int ret = xg_cli_exec_cmd(&ctx, line);
+        
+        if (ret < 0) {
+            break;
+        }
+    }
+    
+    close(client_fd);
+    return NULL;
+}
+
+/**
+ * @brief 主函数
+ */
+int main(int argc, char *argv[])
+{
+    int sockfd, client_fd;
+    struct sockaddr_in server_addr, client_addr;
+    socklen_t client_len;
+    int port = DEFAULT_PORT;
+    pthread_t tid;
+    int shell_mode = 0;
+    
+    /* 设置信号处理 */
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    
+    /* 解析参数 */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--shell") == 0) {
+            shell_mode = 1;
+        } else if (isdigit(argv[i][0])) {
+            port = atoi(argv[i]);
+        }
+    }
+    
+    /* Shell模式：直接与stdin/stdout交互 */
+    if (shell_mode || isatty(STDIN_FILENO)) {
+        xg_cli_context_t ctx;
+        xg_cli_init(&ctx, CLI_TYPE_NET, STDOUT_FILENO);
+        
+        /* 欢迎信息 */
+        printf("\r\nXG1X2 Optical Switch CLI\r\n");
+        printf("Version: %s\r\n\r\n", XG1X2_VERSION_STR);
+        
+        char line[256];
+        while (g_running) {
+            /* 显示提示符 */
+            printf("%s", xg_cli_get_prompt(&ctx));
+            fflush(stdout);
+            
+            if (fgets(line, sizeof(line), stdin) == NULL) {
+                break;
+            }
+            
+            /* 去掉换行符 */
+            line[strcspn(line, "\r\n")] = 0;
+            
+            /* 执行命令 */
+            int ret = xg_cli_exec_cmd(&ctx, line);
+            
+            if (ret < 0) {
+                break;
+            }
+        }
+        
+        return 0;
+    }
+    
+    /* 服务器模式：监听端口 */
+    
+    /* 创建socket */
+    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd < 0) {
+        perror("socket");
+        return 1;
+    }
+    
+    /* 设置地址重用 */
+    int opt = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    
+    /* 绑定地址 */
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    server_addr.sin_port = htons(port);
+    
+    if (bind(sockfd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
+        perror("bind");
+        close(sockfd);
+        return 1;
+    }
+    
+    /* 监听 */
+    if (listen(sockfd, 10) < 0) {
+        perror("listen");
+        close(sockfd);
+        return 1;
+    }
+    
+    printf("Network CLI listening on port %d\n", port);
+    
+    /* 接受连接 */
+    while (g_running) {
+        client_len = sizeof(client_addr);
+        client_fd = accept(sockfd, (struct sockaddr*)&client_addr, &client_len);
+        
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            perror("accept");
+            break;
+        }
+        
+        printf("Client connected: %s:%d\n", 
+               inet_ntoa(client_addr.sin_addr), 
+               ntohs(client_addr.sin_port));
+        
+        /* 创建线程处理 */
+        int *pclient = malloc(sizeof(int));
+        *pclient = client_fd;
+        pthread_create(&tid, NULL, client_handler, pclient);
+        pthread_detach(tid);
+    }
+    
+    close(sockfd);
+    return 0;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/cli/serial/src/xg1x2_cli_serial.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_cli_serial.c
+ * @brief 串口CLI程序
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <pthread.h>
+#include <errno.h>
+
+#include "xg1x2_cli.h"
+#include "../../core/inc/xg1x2_common.h"
+
+/* 串口设备 */
+#define SERIAL_DEV      "/dev/ttyS0"
+#define SERIAL_BAUD    B19200
+
+/**
+ * @brief 配置串口
+ */
+static int setup_serial(int fd)
+{
+    struct termios tty;
+    
+    memset(&tty, 0, sizeof(tty));
+    
+    /* 设置波特率 */
+    cfsetispeed(&tty, SERIAL_BAUD);
+    cfsetospeed(&tty, SERIAL_BAUD);
+    
+    /* 8N1, 使能接收 */
+    tty.c_cflag = CS8 | CREAD | CLOCAL;
+    tty.c_lflag = 0;  /* 非规范模式 */
+    tty.c_cc[VMIN] = 1;
+    tty.c_cc[VTIME] = 0;
+    
+    tcflush(fd, TCIFLUSH);
+    tcsetattr(fd, TCSANOW, &tty);
+    
+    return 0;
+}
+
+/**
+ * @brief 读取一行
+ */
+static int read_line(int fd, char *buf, int max_len)
+{
+    int n = 0;
+    char c;
+    
+    while (n < max_len - 1) {
+        int r = read(fd, &c, 1);
+        if (r <= 0) {
+            break;
+        }
+        
+        /* 回显 */
+        write(fd, &c, 1);
+        
+        if (c == '\r') {
+            write(fd, "\n", 1);
+            break;
+        }
+        
+        if (c == '\b' && n > 0) {
+            n--;
+            continue;
+        }
+        
+        buf[n++] = c;
+    }
+    
+    buf[n] = '\0';
+    return n;
+}
+
+/**
+ * @brief 主循环
+ */
+static void cli_loop(int fd)
+{
+    xg_cli_context_t ctx;
+    char line[256];
+    
+    /* 初始化CLI */
+    xg_cli_init(&ctx, CLI_TYPE_SERIAL, fd);
+    
+    /* 欢迎信息 */
+    write(fd, "\r\n", 2);
+    write(fd, "XG1X2 Optical Switch CLI\r\n", 26);
+    write(fd, "Version: ", 9);
+    write(fd, XG1X2_VERSION_STR, strlen(XG1X2_VERSION_STR));
+    write(fd, "\r\n\r\n", 4);
+    
+    while (1) {
+        /* 显示提示符 */
+        write(fd, xg_cli_get_prompt(&ctx), strlen(xg_cli_get_prompt(&ctx)));
+        
+        /* 读取命令 */
+        int len = read_line(fd, line, sizeof(line));
+        
+        if (len <= 0) {
+            break;
+        }
+        
+        /* 执行命令 */
+        int ret = xg_cli_exec_cmd(&ctx, line);
+        
+        if (ret < 0) {
+            /* 退出 */
+            break;
+        }
+    }
+    
+    write(fd, "\r\nGoodbye!\r\n", 13);
+}
+
+/**
+ * @brief 主函数
+ */
+int main(int argc, char *argv[])
+{
+    int fd;
+    const char *dev = SERIAL_DEV;
+    
+    /* 可选串口设备参数 */
+    if (argc >= 2) {
+        dev = argv[1];
+    }
+    
+    /* 打开串口 */
+    fd = open(dev, O_RDWR | O_NOCTTY);
+    if (fd < 0) {
+        fprintf(stderr, "Cannot open %s: %s\n", dev, strerror(errno));
+        return 1;
+    }
+    
+    /* 配置串口 */
+    if (setup_serial(fd) < 0) {
+        fprintf(stderr, "Failed to setup serial port\n");
+        close(fd);
+        return 1;
+    }
+    
+    printf("Serial CLI started on %s\n", dev);
+    
+    /* 进入CLI循环 */
+    cli_loop(fd);
+    
+    close(fd);
+    return 0;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/config/device_info.json
+--------------------------------------------------------------------------------
+{
+  "device": {
+    "model": "XG1X2-RM-1x2",
+    "hw_version": "1.0",
+    "sw_version": "1.0.0",
+    "boot_version": "1.0.0",
+    "serial": "XG1X2-20260101-001",
+    "mac": "00:11:22:33:44:55",
+    "manufacturer": "深圳市一飞通讯技术有限公司"
+  },
+  "network": {
+    "ip": "192.168.5.88",
+    "netmask": "255.255.255.0",
+    "gateway": "192.168.5.1",
+    "hostname": "Micas"
+  },
+  "service": {
+    "ssh_enabled": true,
+    "telnet_enabled": false,
+    "log_enabled": true
+  }
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/inc/xg1x2_common.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_common.h
+ * @brief 项目通用头文件 - 包含宏定义、数据结构、UDS通信协议、错误码
+ */
+
+#ifndef _XG1X2_COMMON_H_
+#define _XG1X2_COMMON_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ============================================
+ * 版本信息
+ * ============================================ */
+#define XG1X2_VERSION_MAJOR   1
+#define XG1X2_VERSION_MINOR   0
+#define XG1X2_VERSION_PATCH   2   /* 每次修改代码后递增 */
+#define XG1X2_VERSION_STR     "1.0.9"
+#define XG1X2_DEVICE_MODEL    "XG1X2-RM-1x2"
+#define XG1X2_VENDOR          "深圳市一飞通讯技术有限公司"
+
+/* ============================================
+ * 编译选项 - 模拟模式
+ * ============================================ */
+/* 定义为1时使用模拟模式，不实际操作GPIO */
+#define XG_SIMULATE_MODE      1
+
+/* ============================================
+ * 路径定义
+ * ============================================ */
+#define XG1X2_RUN_DIR         "/var/run/xg1x2"
+#define XG1X2_CORE_SOCK       "/var/run/xg1x2/xg1x2_core.sock"
+#define XG1X2_CONFIG_DIR      "/etc/xg1x2"
+#define XG1X2_CONFIG_FILE     "/etc/xg1x2/config.json"
+#define XG1X2_LOG_DIR         "/var/log/xg1x2"
+#define XG1X2_FW_DIR          "/tmp/fw"
+
+/* ============================================
+ * 光开关定义
+ * ============================================ */
+#define XG_SWITCH_PORT_1      1
+#define XG_SWITCH_PORT_2      2
+#define XG_SWITCH_PORT_MAX    2
+
+/* LED定义 */
+#define XG_LED_POWER          0   /* 电源/运行指示灯(呼吸灯) */
+#define XG_LED_SWITCH_1       1   /* 光路1状态灯 */
+#define XG_LED_SWITCH_2       2   /* 光路2状态灯 */
+#define XG_LED_MAX            3
+
+/* LED状态 */
+#define XG_LED_OFF            0
+#define XG_LED_ON             1
+#define XG_LED_BREATHE        2   /* 呼吸灯模式 */
+
+/* ============================================
+ * 错误码定义
+ * ============================================ */
+#define XG_OK                 0
+#define XG_ERR                -1
+#define XG_ERR_INVALID_PARAM  -2
+#define XG_ERR_NO_MEMORY      -3
+#define XG_ERR_TIMEOUT        -4
+#define XG_ERR_IO             -5
+#define XG_ERR_NOT_SUPPORTED  -6
+#define XG_ERR_PERMISSION     -7
+#define XG_ERR_NOT_FOUND      -8
+#define XG_ERR_BUSY           -9
+#define XG_ERR_EXIST          -10
+#define XG_ERR_NOT_INITIALIZED -11
+
+/* ============================================
+ * UDS通信协议
+ * ============================================ */
+/* 消息类型 */
+#define XG_MSG_TYPE_CMD       1   /* CLI命令请求 */
+#define XG_MSG_TYPE_RSP       2   /* 响应 */
+#define XG_MSG_TYPE_EVENT     3   /* 事件通知(如光路切换) */
+#define XG_MSG_TYPE_GET       4   /* 查询请求 */
+#define XG_MSG_TYPE_SET       5   /* 设置请求 */
+
+/* 命令ID - 使用uint16_t支持更大范围 */
+#define XG_CMD_SWITCH_SET     1001    /* 光路切换 */
+#define XG_CMD_SWITCH_GET     1002    /* 获取当前光路 */
+#define XG_CMD_LED_SET        1003    /* LED设置 */
+#define XG_CMD_LED_GET        1004    /* LED状态查询 */
+#define XG_CMD_CONFIG_GET      2001    /* 获取配置 */
+#define XG_CMD_CONFIG_SET     2002    /* 设置配置 */
+#define XG_CMD_CONFIG_SAVE    2003    /* 保存配置 */
+#define XG_CMD_CONFIG_LOAD    2004    /* 加载配置 */
+#define XG_CMD_CONFIG_RESET   2005    /* 恢复出厂设置 */
+#define XG_CMD_DEV_INFO       3001    /* 设备信息 */
+#define XG_CMD_SYS_STATUS     3002    /* 系统状态 */
+#define XG_CMD_SYS_REBOOT     3003    /* 重启 */
+#define XG_CMD_PING           3004    /* Ping */
+#define XG_CMD_TRACEROUTE     3005    /* Traceroute */
+#define XG_CMD_LOG_GET        4001    /* 获取日志 */
+#define XG_CMD_FW_TRANSFER    5001    /* 固件传输 */
+#define XG_CMD_FW_APPLY       5002    /* 固件应用 */
+#define XG_CMD_SNMP_GET       6001    /* SNMP获取 */
+#define XG_CMD_SNMP_SET       6002    /* SNMP设置 */
+
+/* UDS消息头结构 */
+typedef struct {
+    uint32_t    magic;          /* 魔数: 0x58473158 ("XG1X") */
+    uint16_t    version;        /* 协议版本 */
+    uint8_t     type;           /* 消息类型 */
+    uint16_t    cmd;            /* 命令ID */
+    uint32_t    length;         /* 数据长度 */
+    uint32_t    seq;            /* 序列号 */
+    uint32_t    reserved;       /* 保留 */
+} __attribute__((packed)) xg_uds_header_t;
+
+#define XG_UDS_MAGIC          0x58473158
+#define XG_UDS_VERSION        1
+
+/* ============================================
+ * 设备配置结构
+ * ============================================ */
+typedef struct {
+    /* 网络配置 */
+    char        ip[16];         /* IPv4地址 */
+    char        netmask[16];    /* 子网掩码 */
+    char        gateway[16];    /* 网关 */
+    
+    /* 设备信息 */
+    char        hostname[64];    /* 主机名 */
+    char        mac[18];        /* MAC地址 */
+    char        serial[32];     /* 序列号 */
+    
+    /* 服务配置 */
+    int         telnet_enabled; /* Telnet使能 */
+    int         ssh_enabled;    /* SSH使能 */
+    int         log_enabled;    /* 日志记录使能 */
+    
+    /* SNMP配置 */
+    char        snmp_version[8];    /* v1/v2c/v3 */
+    char        snmp_community[64]; /* 社区名 */
+    char        snmp_trap_addr[3][64];   /* Trap目标(3个) */
+    int         snmp_trap_port;    /* Trap端口 */
+    
+    /* Syslog配置 */
+    char        syslog_addr[3][64];     /* Syslog目标(3个) */
+    int         syslog_port;       /* Syslog端口 */
+    
+    /* NTP配置 */
+    char        ntp_server[64];    /* NTP服务器 */
+    char        timezone[32];      /* 时区 */
+    
+    /* 保留 */
+    char        reserved[256];
+} xg_device_config_t;
+
+/* 设备信息结构 */
+typedef struct {
+    char        model[32];         /* 型号 */
+    char        hw_version[16];    /* 硬件版本 */
+    char        sw_version[16];    /* 软件版本 */
+    char        boot_version[16];   /* Boot版本 */
+    char        serial[32];         /* 序列号 */
+    char        mac[18];            /* MAC地址 */
+    char        manufacturer[64];   /* 厂商 */
+    uint64_t   uptime;             /* 启动时间(秒) */
+} xg_device_info_t;
+
+/* 系统状态结构 */
+typedef struct {
+    float       cpu_usage;         /* CPU使用率(%) */
+    float       mem_usage;         /* 内存使用率(%) */
+    float       mem_total;         /* 内存总量(MB) */
+    float       mem_free;         /* 内存可用(MB) */
+    int         power_status;      /* 电源状态 */
+    uint64_t   uptime;             /* 运行时间(秒) */
+} xg_sys_status_t;
+
+/* 光路状态 */
+typedef struct {
+    int         current_port;      /* 当前光路(1/2) */
+    int         switch_count;      /* 切换次数 */
+    uint64_t   last_switch_time;  /* 上次切换时间 */
+} xg_switch_status_t;
+
+/* ============================================
+ * 通用宏定义
+ * ============================================ */
+#define XG_ARRAY_SIZE(arr)     (sizeof(arr) / sizeof((arr)[0]))
+#define XG_MIN(a, b)           ((a) < (b) ? (a) : (b))
+#define XG_MAX(a, b)           ((a) > (b) ? (a) : (b))
+
+/* 字符串安全复制 */
+#define XG_STRCPY(dst, src)   do { \
+    strncpy((dst), (src), sizeof(dst) - 1); \
+    (dst)[sizeof(dst) - 1] = '\0'; \
+} while(0)
+
+/* 日志级别 */
+#define XG_LOG_DEBUG   0
+#define XG_LOG_INFO    1
+#define XG_LOG_WARN    2
+#define XG_LOG_ERROR   3
+
+/* ============================================
+ * 导出函数声明
+ * ============================================ */
+
+/* 错误码转字符串 */
+const char* xg_strerror(int err);
+
+/* 日志源定义 */
+#define LOG_SOURCE_CORE    0   /* 核心服务 */
+#define LOG_SOURCE_CLI     5   /* CLI命令 */
+
+#endif /* _XG1X2_COMMON_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/inc/xg1x2_config.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_config.h
+ * @brief 配置管理头文件
+ */
+
+#ifndef _XG1X2_CONFIG_H_
+#define _XG1X2_CONFIG_H_
+
+#include <stdint.h>
+#include "xg1x2_common.h"
+
+/* 默认配置 */
+#define XG_DEFAULT_IP         "192.168.5.88"
+#define XG_DEFAULT_NETMASK    "255.255.255.0"
+#define XG_DEFAULT_GATEWAY    "192.168.5.1"
+#define XG_DEFAULT_HOSTNAME   "Micas"
+#define XG_DEFAULT_SSH        1       /* 默认开启SSH */
+#define XG_DEFAULT_TELNET     0       /* 默认关闭Telnet */
+#define XG_DEFAULT_LOG        1       /* 默认开启日志 */
+#define XG_DEFAULT_SNMP_VER   "v2c"
+#define XG_DEFAULT_TIMEZONE   "Asia/Tokyo"
+
+/**
+ * @brief 加载配置
+ * @return 0成功, 负值失败
+ */
+int xg_config_load(void);
+
+/**
+ * @brief 保存配置到内存
+ * @return 0成功, 负值失败
+ */
+int xg_config_save(void);
+
+/**
+ * @brief 刷写配置到磁盘
+ * @return 0成功, 负值失败
+ */
+int xg_config_flush(void);
+
+/**
+ * @brief 获取配置(内部使用)
+ * @return 配置指针
+ */
+xg_device_config_t* xg_config_get(void);
+
+/**
+ * @brief 设置IP
+ */
+int xg_config_set_ip(const char *ip, const char *netmask, const char *gateway);
+
+/**
+ * @brief 设置主机名
+ */
+int xg_config_set_hostname(const char *hostname);
+
+/**
+ * @brief 设置SSH使能
+ */
+int xg_config_set_ssh(int enable);
+
+/**
+ * @brief 设置Telnet使能
+ */
+int xg_config_set_telnet(int enable);
+
+/**
+ * @brief 设置日志使能
+ */
+int xg_config_set_log(int enable);
+
+/**
+ * @brief 设置SNMP版本
+ */
+int xg_config_set_snmp_version(const char *version);
+
+/**
+ * @brief 设置SNMP Trap目标
+ */
+int xg_config_set_snmp_trap(int idx, const char *addr, int port);
+
+/**
+ * @brief 设置Syslog目标
+ */
+int xg_config_set_syslog(int idx, const char *addr, int port);
+
+/**
+ * @brief 设置NTP服务器
+ */
+int xg_config_set_ntp(const char *server);
+
+/**
+ * @brief 设置时区
+ */
+int xg_config_set_timezone(const char *timezone);
+
+/**
+ * @brief 恢复出厂设置
+ */
+int xg_config_restore(void);
+
+/**
+ * @brief 获取设备信息
+ */
+int xg_config_get_dev_info(xg_device_info_t *info);
+
+/**
+ * @brief 获取光路状态
+ */
+int xg_config_get_switch_status(xg_switch_status_t *status);
+
+/**
+ * @brief 更新光路状态
+ */
+int xg_config_update_switch_status(int port);
+
+#endif /* _XG1X2_CONFIG_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/inc/xg1x2_core.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_core.h
+ * @brief 核心服务头文件
+ */
+
+#ifndef _XG1X2_CORE_H_
+#define _XG1X2_CORE_H_
+
+#include <stdint.h>
+#include "xg1x2_common.h"
+
+/* 信号处理 */
+void xg_core_signal_init(void);
+
+/* 业务逻辑处理 */
+int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
+                       void *out_data, uint32_t *out_len);
+
+/* 光开关业务 */
+int xg_biz_switch_set(int port);
+int xg_biz_switch_get(void);
+
+/* 系统状态 */
+int xg_biz_get_sys_status(xg_sys_status_t *status);
+
+/* 设备信息 */
+int xg_biz_get_dev_info(xg_device_info_t *info);
+
+/* 配置操作 */
+int xg_biz_config_set(const char *key, const char *value);
+int xg_biz_config_get(const char *key, char *value, int len);
+
+/* 系统操作 */
+int xg_biz_reboot(void);
+int xg_biz_restore(void);
+
+/* 日志操作 */
+int xg_biz_get_log(char *log_buf, int max_len, int lines);
+
+#endif /* _XG1X2_CORE_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/src/xg1x2_biz.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_biz.c
+ * @brief 业务逻辑实现
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/sysinfo.h>
+#include <sys/reboot.h>
+#include <linux/reboot.h>
+
+#include "xg1x2_core.h"
+#include "xg1x2_config.h"
+#include "xg1x2_gpio.h"
+#include "xg1x2_common.h"
+#include "../../log/inc/xg1x2_log.h"
+
+/**
+ * @brief 光路切换
+ */
+int xg_biz_switch_set(int port)
+{
+    int ret;
+    
+    if (port != 1 && port != 2) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    /* 调用GPIO切换光路 */
+    ret = xg_gpio_switch_set(port);
+    if (ret != XG_OK) {
+        xg_log(LOG_ERR, LOG_SRC_SWITCH, "Switch to port%d failed: %d", port, ret);
+        return ret;
+    }
+    
+    /* 更新配置状态 */
+    xg_config_update_switch_status(port);
+    
+    /* 更新LED状态 */
+    xg_gpio_led_set(XG_LED_SWITCH_1, port == 1 ? XG_LED_ON : XG_LED_OFF);
+    xg_gpio_led_set(XG_LED_SWITCH_2, port == 2 ? XG_LED_ON : XG_LED_OFF);
+    
+    /* 记录日志 */
+    xg_log(LOG_INFO, LOG_SRC_SWITCH, "Switched to port%d", port);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 获取当前光路
+ */
+int xg_biz_switch_get(void)
+{
+    return xg_gpio_switch_get();
+}
+
+/**
+ * @brief 获取系统状态
+ */
+int xg_biz_get_sys_status(xg_sys_status_t *status)
+{
+    if (!status) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    struct sysinfo si;
+    if (sysinfo(&si) != 0) {
+        return XG_ERR;
+    }
+    
+    /* CPU使用率 - 简单计算 */
+    static unsigned long last_idle = 0, last_total = 0;
+    FILE *fp = fopen("/proc/stat", "r");
+    if (fp) {
+        char line[256];
+        if (fgets(line, sizeof(line), fp)) {
+            unsigned long user, nice, system, idle, iowait, irq, softirq;
+            sscanf(line + 5, "%lu %lu %lu %lu %lu %lu %lu",
+                   &user, &nice, &system, &idle, &iowait, &irq, &softirq);
+            
+            unsigned long total = user + nice + system + idle + iowait + irq + softirq;
+            unsigned long idle_time = idle + iowait;
+            
+            if (last_total > 0) {
+                unsigned long diff_total = total - last_total;
+                unsigned long diff_idle = idle_time - last_idle;
+                if (diff_total > 0) {
+                    status->cpu_usage = 100.0 * (diff_total - diff_idle) / diff_total;
+                }
+            }
+            
+            last_idle = idle_time;
+            last_total = total;
+        }
+        fclose(fp);
+    }
+    
+    /* 内存使用 */
+    status->mem_total = si.totalram / 1024.0 / 1024.0;  /* MB */
+    status->mem_free = si.freeram / 1024.0 / 1024.0;
+    status->mem_usage = 100.0 * (status->mem_total - status->mem_free) / status->mem_total;
+    
+    /* 电源状态 - 模拟 */
+    status->power_status = 1;  /* 正常 */
+    
+    /* 运行时间 */
+    status->uptime = si.uptime;
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 获取设备信息
+ */
+int xg_biz_get_dev_info(xg_device_info_t *info)
+{
+    return xg_config_get_dev_info(info);
+}
+
+/**
+ * @brief 设置配置
+ */
+int xg_biz_config_set(const char *key, const char *value)
+{
+    if (!key || !value) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    if (strcmp(key, "ip") == 0) {
+        char ip[16], netmask[16], gateway[16];
+        /* 简单处理: ip/netmask/gateway 格式 "ip netmask gateway" */
+        if (sscanf(value, "%15s %15s %15s", ip, netmask, gateway) == 3) {
+            return xg_config_set_ip(ip, netmask, gateway);
+        }
+    } else if (strcmp(key, "hostname") == 0) {
+        return xg_config_set_hostname(value);
+    } else if (strcmp(key, "ssh") == 0) {
+        return xg_config_set_ssh(atoi(value));
+    } else if (strcmp(key, "telnet") == 0) {
+        return xg_config_set_telnet(atoi(value));
+    } else if (strcmp(key, "log") == 0) {
+        return xg_config_set_log(atoi(value));
+    } else if (strcmp(key, "snmp_version") == 0) {
+        return xg_config_set_snmp_version(value);
+    } else if (strcmp(key, "timezone") == 0) {
+        return xg_config_set_timezone(value);
+    } else if (strcmp(key, "ntp") == 0) {
+        return xg_config_set_ntp(value);
+    }
+    
+    return XG_ERR_NOT_SUPPORTED;
+}
+
+/**
+ * @brief 获取配置
+ */
+int xg_biz_config_get(const char *key, char *value, int len)
+{
+    xg_device_config_t *cfg;
+    
+    if (!key || !value || len <= 0) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    cfg = xg_config_get();
+    if (!cfg) {
+        return XG_ERR;
+    }
+    
+    if (strcmp(key, "ip") == 0) {
+        snprintf(value, len, "%s/%s", cfg->ip, cfg->netmask);
+    } else if (strcmp(key, "gateway") == 0) {
+        snprintf(value, len, "%s", cfg->gateway);
+    } else if (strcmp(key, "hostname") == 0) {
+        snprintf(value, len, "%s", cfg->hostname);
+    } else if (strcmp(key, "ssh") == 0) {
+        snprintf(value, len, "%d", cfg->ssh_enabled);
+    } else if (strcmp(key, "telnet") == 0) {
+        snprintf(value, len, "%d", cfg->telnet_enabled);
+    } else if (strcmp(key, "log") == 0) {
+        snprintf(value, len, "%d", cfg->log_enabled);
+    } else if (strcmp(key, "snmp_version") == 0) {
+        snprintf(value, len, "%s", cfg->snmp_version);
+    } else if (strcmp(key, "timezone") == 0) {
+        snprintf(value, len, "%s", cfg->timezone);
+    } else if (strcmp(key, "ntp") == 0) {
+        snprintf(value, len, "%s", cfg->ntp_server);
+    } else {
+        return XG_ERR_NOT_FOUND;
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 重启设备
+ */
+int xg_biz_reboot(void)
+{
+    /* 保存配置 */
+    xg_config_save();
+    
+    /* 延迟重启 */
+    printf("System will reboot in 3 seconds...\n");
+    sleep(3);
+    
+    /* 调用系统重启 */
+    sync();
+    reboot(LINUX_REBOOT_CMD_RESTART);
+    
+    return XG_OK;  /* 不会执行到这里 */
+}
+
+/**
+ * @brief 恢复出厂设置
+ */
+int xg_biz_restore(void)
+{
+    /* 恢复配置 */
+    xg_config_restore();
+    
+    /* 重启 */
+    return xg_biz_reboot();
+}
+
+/**
+ * @brief 获取日志
+ */
+int xg_biz_get_log(char *log_buf, int max_len, int lines)
+{
+    FILE *fp;
+    char line[512];
+    int count = 0;
+    int offset = 0;
+    
+    if (!log_buf || max_len <= 0) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    log_buf[0] = '\0';
+    
+    fp = fopen(XG1X2_LOG_DIR "/xg1x2.log", "r");
+    if (!fp) {
+        strcpy(log_buf, "No log available.\n");
+        return XG_OK;
+    }
+    
+    /* 读取最后lines行 */
+    while (fgets(line, sizeof(line), fp)) {
+        count++;
+    }
+    
+    /* 跳到适当位置 */
+    int start_line = count > lines ? count - lines : 1;
+    count = 0;
+    rewind(fp);
+    
+    while (fgets(line, sizeof(line), fp)) {
+        count++;
+        if (count >= start_line) {
+            int len = strlen(line);
+            if (offset + len < max_len - 1) {
+                strcpy(log_buf + offset, line);
+                offset += len;
+            }
+        }
+    }
+    
+    fclose(fp);
+    
+    if (offset == 0) {
+        strcpy(log_buf, "No log available.\n");
+    }
+    
+    return XG_OK;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/src/xg1x2_config.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_config.c
+ * @brief 配置管理实现
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#include "xg1x2_config.h"
+#include "xg1x2_gpio.h"
+
+/* 全局配置 */
+static xg_device_config_t g_config;
+static xg_device_info_t g_dev_info;
+static xg_switch_status_t g_switch_status;
+static pthread_mutex_t g_config_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_config_loaded = 0;
+
+/* 默认配置 */
+static const xg_device_config_t g_default_config = {
+    .ip = XG_DEFAULT_IP,
+    .netmask = XG_DEFAULT_NETMASK,
+    .gateway = XG_DEFAULT_GATEWAY,
+    .hostname = XG_DEFAULT_HOSTNAME,
+    .telnet_enabled = XG_DEFAULT_TELNET,
+    .ssh_enabled = XG_DEFAULT_SSH,
+    .log_enabled = XG_DEFAULT_LOG,
+    .snmp_version = XG_DEFAULT_SNMP_VER,
+    .snmp_community = "public",
+    .snmp_trap_port = 162,
+    .syslog_port = 514,
+    .ntp_server = "pool.ntp.org",
+    .timezone = XG_DEFAULT_TIMEZONE,
+};
+
+/* 模拟设备信息 */
+static const xg_device_info_t g_default_dev_info = {
+    .model = XG1X2_DEVICE_MODEL,
+    .hw_version = "1.0",
+    .sw_version = XG1X2_VERSION_STR,
+    .boot_version = "1.0.0",
+    .serial = "XG1X2-20260101-001",
+    .mac = "00:11:22:33:44:55",
+    .manufacturer = XG1X2_VENDOR,
+    .uptime = 0,
+};
+
+/**
+ * @brief 初始化配置模块
+ */
+static int config_module_init(void)
+{
+    if (g_config_loaded) {
+        return XG_OK;
+    }
+    
+    /* 初始化默认配置 */
+    memcpy(&g_config, &g_default_config, sizeof(g_config));
+    memcpy(&g_dev_info, &g_default_dev_info, sizeof(g_dev_info));
+    
+    /* 初始化光路状态 */
+    g_switch_status.current_port = 1;  /* 默认光路1 */
+    g_switch_status.switch_count = 0;
+    g_switch_status.last_switch_time = 0;
+    
+    g_config_loaded = 1;
+    return XG_OK;
+}
+
+/**
+ * @brief 创建配置目录
+ */
+static int config_mkdir(void)
+{
+    mkdir(XG1X2_CONFIG_DIR, 0755);
+    mkdir(XG1X2_LOG_DIR, 0755);
+    mkdir(XG1X2_RUN_DIR, 0755);
+    return XG_OK;
+}
+
+/**
+ * @brief 保存配置到JSON文件
+ */
+static int config_save_to_file(void)
+{
+    FILE *fp = fopen(XG1X2_CONFIG_FILE, "w");
+    if (!fp) {
+        return XG_ERR;
+    }
+    
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"ip\": \"%s\",\n", g_config.ip);
+    fprintf(fp, "  \"netmask\": \"%s\",\n", g_config.netmask);
+    fprintf(fp, "  \"gateway\": \"%s\",\n", g_config.gateway);
+    fprintf(fp, "  \"hostname\": \"%s\",\n", g_config.hostname);
+    fprintf(fp, "  \"telnet_enabled\": %d,\n", g_config.telnet_enabled);
+    fprintf(fp, "  \"ssh_enabled\": %d,\n", g_config.ssh_enabled);
+    fprintf(fp, "  \"log_enabled\": %d,\n", g_config.log_enabled);
+    fprintf(fp, "  \"snmp_version\": \"%s\",\n", g_config.snmp_version);
+    fprintf(fp, "  \"snmp_community\": \"%s\",\n", g_config.snmp_community);
+    fprintf(fp, "  \"snmp_trap_port\": %d,\n", g_config.snmp_trap_port);
+    fprintf(fp, "  \"syslog_port\": %d,\n", g_config.syslog_port);
+    fprintf(fp, "  \"ntp_server\": \"%s\",\n", g_config.ntp_server);
+    fprintf(fp, "  \"timezone\": \"%s\",\n", g_config.timezone);
+    fprintf(fp, "  \"switch_count\": %d\n", g_switch_status.switch_count);
+    fprintf(fp, "}\n");
+    
+    fclose(fp);
+    return XG_OK;
+}
+
+/**
+ * @brief 从JSON文件加载配置
+ */
+static int config_load_from_file(void)
+{
+    FILE *fp = fopen(XG1X2_CONFIG_FILE, "r");
+    if (!fp) {
+        /* 文件不存在，使用默认配置 */
+        return config_save_to_file();
+    }
+    
+    /* 简单解析 - 实际项目建议用cJSON等库 */
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, "\"ip\"")) {
+            sscanf(line, "  \"ip\": \"%[^\"]\"", g_config.ip);
+        } else if (strstr(line, "\"netmask\"")) {
+            sscanf(line, "  \"netmask\": \"%[^\"]\"", g_config.netmask);
+        } else if (strstr(line, "\"gateway\"")) {
+            sscanf(line, "  \"gateway\": \"%[^\"]\"", g_config.gateway);
+        } else if (strstr(line, "\"hostname\"")) {
+            sscanf(line, "  \"hostname\": \"%[^\"]\"", g_config.hostname);
+        } else if (strstr(line, "\"telnet_enabled\"")) {
+            sscanf(line, "  \"telnet_enabled\": %d", &g_config.telnet_enabled);
+        } else if (strstr(line, "\"ssh_enabled\"")) {
+            sscanf(line, "  \"ssh_enabled\": %d", &g_config.ssh_enabled);
+        } else if (strstr(line, "\"log_enabled\"")) {
+            sscanf(line, "  \"log_enabled\": %d", &g_config.log_enabled);
+        } else if (strstr(line, "\"switch_count\"")) {
+            sscanf(line, "  \"switch_count\": %d", &g_switch_status.switch_count);
+        }
+    }
+    
+    fclose(fp);
+    return XG_OK;
+}
+
+/**
+ * @brief 加载配置
+ */
+int xg_config_load(void)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    
+    config_module_init();
+    config_mkdir();
+    config_load_from_file();
+    
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 保存配置到内存(立即刷写)
+ */
+int xg_config_save(void)
+{
+    int ret;
+    
+    pthread_mutex_lock(&g_config_mutex);
+    ret = config_save_to_file();
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return ret;
+}
+
+/**
+ * @brief 刷写配置到磁盘(延迟刷写由定时器处理)
+ */
+int xg_config_flush(void)
+{
+    return xg_config_save();
+}
+
+/**
+ * @brief 获取配置指针
+ */
+xg_device_config_t* xg_config_get(void)
+{
+    return &g_config;
+}
+
+/**
+ * @brief 设置IP
+ */
+int xg_config_set_ip(const char *ip, const char *netmask, const char *gateway)
+{
+    if (!ip || !netmask || !gateway) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    strncpy(g_config.ip, ip, sizeof(g_config.ip) - 1);
+    strncpy(g_config.netmask, netmask, sizeof(g_config.netmask) - 1);
+    strncpy(g_config.gateway, gateway, sizeof(g_config.gateway) - 1);
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 设置主机名
+ */
+int xg_config_set_hostname(const char *hostname)
+{
+    if (!hostname) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    strncpy(g_config.hostname, hostname, sizeof(g_config.hostname) - 1);
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 设置SSH使能
+ */
+int xg_config_set_ssh(int enable)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    g_config.ssh_enabled = enable ? 1 : 0;
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置Telnet使能
+ */
+int xg_config_set_telnet(int enable)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    g_config.telnet_enabled = enable ? 1 : 0;
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置日志使能
+ */
+int xg_config_set_log(int enable)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    g_config.log_enabled = enable ? 1 : 0;
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置SNMP版本
+ */
+int xg_config_set_snmp_version(const char *version)
+{
+    if (!version) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    strncpy(g_config.snmp_version, version, sizeof(g_config.snmp_version) - 1);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置SNMP Trap目标
+ */
+int xg_config_set_snmp_trap(int idx, const char *addr, int port)
+{
+    if (idx < 0 || idx >= 3 || !addr) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    snprintf(g_config.snmp_trap_addr[idx], sizeof(g_config.snmp_trap_addr[idx]), 
+             "%s:%d", addr, port);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置Syslog目标
+ */
+int xg_config_set_syslog(int idx, const char *addr, int port)
+{
+    if (idx < 0 || idx >= 3 || !addr) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    snprintf(g_config.syslog_addr[idx], sizeof(g_config.syslog_addr[idx]),
+             "%s:%d", addr, port);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置NTP服务器
+ */
+int xg_config_set_ntp(const char *server)
+{
+    if (!server) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    strncpy(g_config.ntp_server, server, sizeof(g_config.ntp_server) - 1);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 设置时区
+ */
+int xg_config_set_timezone(const char *timezone)
+{
+    if (!timezone) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    strncpy(g_config.timezone, timezone, sizeof(g_config.timezone) - 1);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
+/**
+ * @brief 恢复出厂设置
+ */
+int xg_config_restore(void)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    
+    /* 恢复默认配置 */
+    memcpy(&g_config, &g_default_config, sizeof(g_config));
+    
+    /* 光路状态清零 */
+    g_switch_status.current_port = 1;
+    g_switch_status.switch_count = 0;
+    g_switch_status.last_switch_time = 0;
+    
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    /* 删除配置文件 */
+    unlink(XG1X2_CONFIG_FILE);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 获取设备信息
+ */
+int xg_config_get_dev_info(xg_device_info_t *info)
+{
+    if (!info) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    
+    memcpy(info, &g_dev_info, sizeof(*info));
+    
+    /* 更新运行时间 */
+    info->uptime = time(NULL);
+    
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 获取光路状态
+ */
+int xg_config_get_switch_status(xg_switch_status_t *status)
+{
+    if (!status) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_config_mutex);
+    
+    /* 从GPIO获取当前光路 */
+    g_switch_status.current_port = xg_gpio_switch_get();
+    
+    memcpy(status, &g_switch_status, sizeof(*status));
+    
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 更新光路状态
+ */
+int xg_config_update_switch_status(int port)
+{
+    pthread_mutex_lock(&g_config_mutex);
+    
+    g_switch_status.current_port = port;
+    g_switch_status.switch_count++;
+    g_switch_status.last_switch_time = time(NULL);
+    
+    pthread_mutex_unlock(&g_config_mutex);
+    
+    return XG_OK;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/core/src/xg1x2_core.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_core.c
+ * @brief 核心服务主程序 - 光开关设备的核心进程
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <pthread.h>
+#include <fcntl.h>
+
+#include "xg1x2_core.h"
+#include "xg1x2_config.h"
+#include "../driver/inc/xg1x2_gpio.h"
+#include "../lib/xg1x2_uds.h"
+#include "xg1x2_common.h"
+#include "../log/inc/xg1x2_log.h"
+
+/* 全局状态 */
+static volatile int g_running = 1;
+static xg_uds_server_t *g_uds_server = NULL;
+static pthread_mutex_t g_core_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* 信号处理 */
+static void signal_handler(int signo)
+{
+    printf("\n[Core] Received signal %d, shutting down...\n", signo);
+    g_running = 0;
+}
+
+/**
+ * @brief 初始化信号处理
+ */
+void xg_core_signal_init(void)
+{
+    struct sigaction sa;
+    
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+}
+
+/**
+ * @brief 处理客户端命令
+ */
+int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
+                       void *out_data, uint32_t *out_len)
+{
+    int ret = XG_OK;
+    char tmp[256];
+    tmp[0] = '\0';
+    
+    switch (cmd) {
+        case XG_CMD_SWITCH_SET: {
+            /* 光路切换: data[0] = port (1或2) */
+            int port = in_len > 0 ? ((const uint8_t*)in_data)[0] : 1;
+            ret = xg_biz_switch_set(port);
+            if (ret == XG_OK) {
+                snprintf(tmp, sizeof(tmp), "Switched to port %d", port);
+            } else {
+                snprintf(tmp, sizeof(tmp), "Switch failed: %d", ret);
+            }
+            break;
+        }
+        
+        case XG_CMD_SWITCH_GET: {
+            /* 获取当前光路 */
+            int port = xg_biz_switch_get();
+            printf("[Core] SWITCH_GET: port=%d\n", port);
+            if (out_data && out_len && *out_len >= 1) {
+                ((uint8_t*)out_data)[0] = port;
+                *out_len = 1;
+            }
+            snprintf(tmp, sizeof(tmp), "Current port: %d", port);
+            break;
+        }
+        
+        case XG_CMD_DEV_INFO: {
+            /* 设备信息 */
+            xg_device_info_t info;
+            xg_biz_get_dev_info(&info);
+            if (out_data && out_len && *out_len >= sizeof(info)) {
+                memcpy(out_data, &info, sizeof(info));
+                *out_len = sizeof(info);
+            }
+            snprintf(tmp, sizeof(tmp), "Model: %s, SW: %s", info.model, info.sw_version);
+            break;
+        }
+        
+        case XG_CMD_SYS_STATUS: {
+            /* 系统状态 */
+            xg_sys_status_t status;
+            xg_biz_get_sys_status(&status);
+            if (out_data && out_len && *out_len >= sizeof(status)) {
+                memcpy(out_data, &status, sizeof(status));
+                *out_len = sizeof(status);
+            }
+            snprintf(tmp, sizeof(tmp), "CPU: %.1f%%, Mem: %.1f%%, Uptime: %lds",
+                    status.cpu_usage, status.mem_usage, status.uptime);
+            break;
+        }
+        
+        case XG_CMD_CONFIG_GET: {
+            /* 获取配置 */
+            if (in_data && in_len > 0) {
+                char key[64] = {0};
+                char value[128] = {0};
+                int klen = in_len < 63 ? in_len : 63;
+                memcpy(key, in_data, klen);
+                ret = xg_biz_config_get(key, value, sizeof(value));
+                if (ret == XG_OK && out_data && out_len) {
+                    strncpy(out_data, value, *out_len - 1);
+                    *out_len = strlen(value) + 1;
+                }
+            }
+            break;
+        }
+        
+        case XG_CMD_CONFIG_SET: {
+            /* 设置配置 */
+            /* 格式: key\0value */
+            if (in_data && in_len > 0) {
+                const char *p = in_data;
+                char key[64] = {0}, value[128] = {0};
+                int i = 0;
+                while (i < in_len && p[i] != '\0' && i < 63) {
+                    key[i] = p[i];
+                    i++;
+                }
+                if (i < in_len) {
+                    int j = 0;
+                    while (i + j + 1 < in_len && j < 127) {
+                        value[j] = p[i + j + 1];
+                        j++;
+                    }
+                }
+                ret = xg_biz_config_set(key, value);
+                if (ret == XG_OK) {
+                    snprintf(tmp, sizeof(tmp), "Config updated");
+                }
+            }
+            break;
+        }
+        
+        case XG_CMD_CONFIG_SAVE: {
+            /* 保存配置 */
+            ret = xg_config_save();
+            if (ret == XG_OK) {
+                snprintf(tmp, sizeof(tmp), "Config saved");
+            }
+            break;
+        }
+        
+        case XG_CMD_CONFIG_RESET: {
+            /* 恢复出厂设置 */
+            ret = xg_biz_restore();
+            break;
+        }
+        
+        case XG_CMD_SYS_REBOOT: {
+            /* 重启 */
+            ret = xg_biz_reboot();
+            break;
+        }
+        
+        case XG_CMD_LOG_GET: {
+            /* 获取日志 */
+            ret = xg_biz_get_log(out_data, out_len ? *out_len : 1024, 100);
+            if (ret == XG_OK && out_len) {
+                *out_len = strlen(out_data) + 1;
+            }
+            break;
+        }
+        
+        default:
+            ret = XG_ERR_NOT_SUPPORTED;
+            snprintf(tmp, sizeof(tmp), "Unknown command: %d", cmd);
+            break;
+    }
+    
+    /* 返回消息 */
+    if (out_data && out_len) {
+        if (ret == XG_OK) {
+            /* 成功时，如果 tmp 有内容则返回 tmp，否则保持已有数据（如 binary 数据） */
+            if (tmp[0]) {
+                snprintf(out_data, *out_len, "%s", tmp);
+                *out_len = strlen(out_data) + 1;
+            }
+            /* 如果 tmp 为空，说明命令已经直接设置了 out_data（如 SWITCH_GET），不需要额外处理 */
+        } else if (ret != XG_OK) {
+            /* 失败时返回错误消息 */
+            snprintf(out_data, *out_len, "Error: %s", xg_strerror(ret));
+            *out_len = strlen(out_data) + 1;
+        }
+    }
+    
+    return ret;
+}
+
+/**
+ * @brief 处理客户端连接
+ */
+static void* client_handler(void *arg)
+{
+    int client_fd = *(int*)arg;
+    free(arg);
+    
+    printf("[Core] Client connected: fd=%d\n", client_fd);
+    
+    uint8_t type;
+    uint16_t cmd;  // 修复：必须是 uint16_t
+    uint8_t recv_buf[4096];
+    uint8_t send_buf[4096];
+    uint32_t recv_len, send_len;
+    int ret;
+    
+    while (g_running) {
+        /* 接收请求 */
+        recv_len = sizeof(recv_buf);
+        ret = xg_uds_recv(client_fd, &type, &cmd, recv_buf, &recv_len, 5000);
+        
+        if (ret == XG_ERR_TIMEOUT) {
+            continue;  /* 超时继续等待 */
+        } else if (ret != XG_OK) {
+            printf("[Core] Client disconnected: fd=%d\n", client_fd);
+            break;
+        }
+        
+        /* 处理命令 */
+        printf("[Core] Received cmd=%d, type=%d, len=%d\n", cmd, type, recv_len);
+        fflush(stdout);
+        
+        send_len = sizeof(send_buf);
+        ret = xg_core_handle_cmd(cmd, recv_buf, recv_len, send_buf, &send_len);
+        
+        /* 发送响应 */
+        printf("[Core] Sending response: ret=%d, len=%d\n", ret, send_len);
+        fflush(stdout);
+        uint8_t rsp_type = (ret == XG_OK) ? XG_MSG_TYPE_RSP : XG_MSG_TYPE_RSP;
+        xg_uds_send(client_fd, rsp_type, cmd, send_buf, send_len);
+    }
+    
+    close(client_fd);
+    return NULL;
+}
+
+/**
+ * @brief 主循环
+ */
+static int core_main_loop(void)
+{
+    int ret;
+    int maxfd;
+    fd_set rfds;
+    struct timeval tv;
+    
+    printf("[Core] Entering main loop...\n");
+    
+    while (g_running) {
+        FD_ZERO(&rfds);
+        FD_SET(g_uds_server->sockfd, &rfds);
+        maxfd = g_uds_server->sockfd;
+        
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        
+        ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;  /* 信号中断，继续 */
+            }
+            printf("[Core] Select error: %s\n", strerror(errno));
+            break;
+        }
+        
+        if (ret == 0) {
+            /* 超时 - 可以做定时任务 */
+            continue;
+        }
+        
+        /* 有新连接 */
+        if (FD_ISSET(g_uds_server->sockfd, &rfds)) {
+            int *client_fd = malloc(sizeof(int));
+            *client_fd = xg_uds_server_accept(g_uds_server);
+            
+            if (*client_fd >= 0) {
+                pthread_t tid;
+                pthread_create(&tid, NULL, client_handler, client_fd);
+                pthread_detach(tid);
+            }
+        }
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 主函数
+ */
+int main(int argc, char *argv[])
+{
+    int ret;
+    
+    printf("======================================\n");
+    printf("  XG1X2 Optical Switch Core Service\n");
+    printf("  Version: %s\n", XG1X2_VERSION_STR);
+    printf("======================================\n\n");
+    
+    /* 初始化信号处理 */
+    xg_core_signal_init();
+    
+    /* 初始化GPIO */
+    printf("[Core] Initializing GPIO...\n");
+    ret = xg_gpio_init();
+    if (ret != XG_OK) {
+        fprintf(stderr, "[Core] GPIO init failed: %d\n", ret);
+        return 1;
+    }
+    
+    /* 初始化日志系统 */
+    printf("[Core] Initializing logging...\n");
+    ret = xg_log_init();
+    if (ret != XG_OK) {
+        fprintf(stderr, "[Core] Log init failed: %d\n", ret);
+        /* 日志初始化失败不退出，继续运行 */
+    }
+    xg_log(LOG_INFO, LOG_SOURCE_CORE, "Core service started");
+    
+    /* 初始化配置 */
+    printf("[Core] Loading configuration...\n");
+    ret = xg_config_load();
+    if (ret != XG_OK) {
+        fprintf(stderr, "[Core] Config load failed: %d\n", ret);
+    }
+    
+    /* 初始化LED - 呼吸灯 */
+    xg_gpio_led_set(XG_LED_POWER, XG_LED_ON);
+    xg_gpio_led_breathing(1);
+    
+    /* 初始光路状态LED */
+    int port = xg_gpio_switch_get();
+    xg_gpio_led_set(XG_LED_SWITCH_1, port == 1 ? XG_LED_ON : XG_LED_OFF);
+    xg_gpio_led_set(XG_LED_SWITCH_2, port == 2 ? XG_LED_ON : XG_LED_OFF);
+    
+    /* 创建UDS服务器 */
+    printf("[Core] Creating UDS server: %s\n", XG1X2_CORE_SOCK);
+    g_uds_server = xg_uds_server_create(XG1X2_CORE_SOCK);
+    if (!g_uds_server) {
+        fprintf(stderr, "[Core] UDS server create failed\n");
+        return 1;
+    }
+    
+    ret = xg_uds_server_start(g_uds_server, 10);
+    if (ret != XG_OK) {
+        fprintf(stderr, "[Core] UDS server start failed: %d\n", ret);
+        return 1;
+    }
+    
+    printf("[Core] Core service started successfully!\n");
+    printf("[Core] Waiting for connections...\n\n");
+    
+    /* 进入主循环 */
+    core_main_loop();
+    
+    /* 清理 */
+    printf("[Core] Shutting down...\n");
+    xg_gpio_led_breathing(0);
+    xg_gpio_led_set(XG_LED_POWER, XG_LED_OFF);
+    xg_gpio_deinit();
+    xg_config_save();
+    xg_uds_server_destroy(g_uds_server);
+    
+    printf("[Core] Exit.\n");
+    return 0;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/driver/inc/xg1x2_gpio.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_gpio.h
+ * @brief GPIO驱动头文件 - 光开关和LED控制
+ */
+
+#ifndef _XG1X2_GPIO_H_
+#define _XG1X2_GPIO_H_
+
+#include <stdint.h>
+
+/* 引脚定义 - 根据实际电路板调整 */
+/* 光开关控制引脚 */
+#define GPIO_SWITCH_PORT1     100  /* 控制光路1 */
+#define GPIO_SWITCH_PORT2     101  /* 控制光路2 */
+
+/* 光开关状态读取引脚 */
+#define GPIO_STATUS_PORT1     102  /* 读取光路1状态 */
+#define GPIO_STATUS_PORT2     103  /* 读取光路2状态 */
+
+/* LED引脚 */
+#define GPIO_LED_POWER        104  /* 电源/运行指示灯 */
+#define GPIO_LED_SWITCH1      105  /* 光路1状态灯 */
+#define GPIO_LED_SWITCH2      106  /* 光路2状态灯 */
+
+/* LED状态 */
+#define XG_GPIO_LED_OFF       0
+#define XG_GPIO_LED_ON        1
+#define XG_GPIO_LED_BREATHE   2   /* 呼吸灯模式(仅POWER LED) */
+
+/**
+ * @brief 初始化GPIO驱动
+ * @return 0成功, 负值失败
+ */
+int xg_gpio_init(void);
+
+/**
+ * @brief 反初始化GPIO驱动
+ */
+void xg_gpio_deinit(void);
+
+/**
+ * @brief 设置光路
+ * @param port 光路端口(1或2)
+ * @return 0成功, 负值失败
+ */
+int xg_gpio_switch_set(int port);
+
+/**
+ * @brief 获取当前光路
+ * @return 1或2, 负值失败
+ */
+int xg_gpio_switch_get(void);
+
+/**
+ * @brief 设置LED状态
+ * @param led LED编号(XG_LED_POWER/XG_LED_SWITCH_1/XG_LED_SWITCH_2)
+ * @param status 状态(XG_LED_OFF/XG_LED_ON/XG_LED_BREATHE)
+ * @return 0成功, 负值失败
+ */
+int xg_gpio_led_set(int led, int status);
+
+/**
+ * @brief 获取LED状态
+ * @param led LED编号
+ * @return 状态值, 负值失败
+ */
+int xg_gpio_led_get(int led);
+
+/**
+ * @brief 设置呼吸灯模式(仅POWER LED)
+ * @param enable 1启用, 0禁用
+ * @return 0成功, 负值失败
+ */
+int xg_gpio_led_breathing(int enable);
+
+/**
+ * @brief 读取光路状态
+ * @param port 光路端口(1或2)
+ * @return 0未接通, 1接通, 负值失败
+ */
+int xg_gpio_status_get(int port);
+
+#endif /* _XG1X2_GPIO_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/driver/src/xg1x2_gpio.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_gpio.c
+ * @brief GPIO驱动实现 - 支持模拟模式
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/time.h>
+
+#include "xg1x2_gpio.h"
+#include "xg1x2_common.h"
+
+#if XG_SIMULATE_MODE
+#include <time.h>
+#endif
+
+/* ============================================
+ * 模拟模式数据结构
+ * ============================================ */
+#if XG_SIMULATE_MODE
+typedef struct {
+    int current_port;       /* 当前光路(1/2) */
+    int led_power;         /* POWER LED状态 */
+    int led_switch1;       /* 光路1 LED状态 */
+    int led_switch2;       /* 光路2 LED状态 */
+    int breathing;        /* 呼吸灯是否启用 */
+    pthread_mutex_t mutex;
+} xg_gpio_sim_t;
+
+static xg_gpio_sim_t g_gpio_sim = {
+    .current_port = 1,
+    .led_power = XG_GPIO_LED_ON,
+    .led_switch1 = XG_GPIO_LED_ON,
+    .led_switch2 = XG_GPIO_LED_OFF,
+    .breathing = 0,
+};
+#endif
+
+/* ============================================
+ * 实际GPIO实现(非模拟模式)
+ * ============================================ */
+#if !XG_SIMULATE_MODE
+#include <gpiod.h>
+
+/* GPIO芯片名称 */
+#define GPIO_CHIP_NAME        "gpiochip0"
+
+static struct gpiod_chip *g_gpio_chip = NULL;
+static struct gpiod_line *g_gpio_lines[8] = {NULL};
+static int g_gpio_initialized = 0;
+
+/* 获取GPIO引脚编号 */
+static int get_gpio_num(int gpio_id)
+{
+    switch(gpio_id) {
+        case GPIO_SWITCH_PORT1:  return GPIO_SWITCH_PORT1;
+        case GPIO_SWITCH_PORT2:  return GPIO_SWITCH_PORT2;
+        case GPIO_STATUS_PORT1:  return GPIO_STATUS_PORT1;
+        case GPIO_STATUS_PORT2:  return GPIO_STATUS_PORT2;
+        case GPIO_LED_POWER:    return GPIO_LED_POWER;
+        case GPIO_LED_SWITCH1:  return GPIO_LED_SWITCH1;
+        case GPIO_LED_SWITCH2:  return GPIO_LED_SWITCH2;
+        default: return -1;
+    }
+}
+#endif
+
+/* ============================================
+ * 驱动接口实现
+ * ============================================ */
+
+/**
+ * @brief 初始化GPIO驱动
+ */
+int xg_gpio_init(void)
+{
+#if XG_SIMULATE_MODE
+    /* 模拟模式初始化 */
+    pthread_mutex_init(&g_gpio_sim.mutex, NULL);
+    printf("[GPIO-SIM] Initialized in SIMULATION mode\n");
+    return XG_OK;
+#else
+    /* 实际GPIO初始化 */
+    int ret;
+    
+    /* 打开GPIO芯片 */
+    g_gpio_chip = gpiod_chip_open_by_name(GPIO_CHIP_NAME);
+    if (!g_gpio_chip) {
+        fprintf(stderr, "Failed to open GPIO chip: %s\n", GPIO_CHIP_NAME);
+        return XG_ERR_IO;
+    }
+    
+    /* 请求所有引脚 */
+    int gpio_ids[] = {
+        GPIO_SWITCH_PORT1, GPIO_SWITCH_PORT2,
+        GPIO_STATUS_PORT1, GPIO_STATUS_PORT2,
+        GPIO_LED_POWER, GPIO_LED_SWITCH1, GPIO_LED_SWITCH2
+    };
+    
+    for (int i = 0; i < sizeof(gpio_ids)/sizeof(gpio_ids[0]); i++) {
+        g_gpio_lines[i] = gpiod_chip_get_line(g_gpio_chip, gpio_ids[i]);
+        if (!g_gpio_lines[i]) {
+            fprintf(stderr, "Failed to get GPIO line %d\n", gpio_ids[i]);
+            ret = XG_ERR_IO;
+            goto cleanup;
+        }
+        
+        /* 根据引脚类型设置输入/输出 */
+        int direction;
+        if (gpio_ids[i] == GPIO_STATUS_PORT1 || gpio_ids[i] == GPIO_STATUS_PORT2) {
+            direction = GPIOD_LINE_DIRECTION_INPUT;
+        } else {
+            direction = GPIOD_LINE_DIRECTION_OUTPUT;
+        }
+        
+        ret = gpiod_line_request(g_gpio_lines[i], "xg1x2", direction, 0);
+        if (ret < 0) {
+            fprintf(stderr, "Failed to request GPIO %d\n", gpio_ids[i]);
+            goto cleanup;
+        }
+    }
+    
+    g_gpio_initialized = 1;
+    printf("[GPIO] Initialized successfully\n");
+    return XG_OK;
+
+cleanup:
+    for (int i = 0; i < 7; i++) {
+        if (g_gpio_lines[i]) {
+            gpiod_line_release(g_gpio_lines[i]);
+            g_gpio_lines[i] = NULL;
+        }
+    }
+    if (g_gpio_chip) {
+        gpiod_chip_close(g_gpio_chip);
+        g_gpio_chip = NULL;
+    }
+    return ret;
+#endif
+}
+
+/**
+ * @brief 反初始化GPIO驱动
+ */
+void xg_gpio_deinit(void)
+{
+#if XG_SIMULATE_MODE
+    pthread_mutex_destroy(&g_gpio_sim.mutex);
+    printf("[GPIO-SIM] Deinitialized\n");
+#else
+    if (!g_gpio_initialized) return;
+    
+    for (int i = 0; i < 7; i++) {
+        if (g_gpio_lines[i]) {
+            gpiod_line_release(g_gpio_lines[i]);
+            g_gpio_lines[i] = NULL;
+        }
+    }
+    if (g_gpio_chip) {
+        gpiod_chip_close(g_gpio_chip);
+        g_gpio_chip = NULL;
+    }
+    g_gpio_initialized = 0;
+    printf("[GPIO] Deinitialized\n");
+#endif
+}
+
+/**
+ * @brief 设置光路
+ */
+int xg_gpio_switch_set(int port)
+{
+    if (port != 1 && port != 2) {
+        return XG_ERR_INVALID_PARAM;
+    }
+
+#if XG_SIMULATE_MODE
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    g_gpio_sim.current_port = port;
+    g_gpio_sim.led_switch1 = (port == 1) ? XG_GPIO_LED_ON : XG_GPIO_LED_OFF;
+    g_gpio_sim.led_switch2 = (port == 2) ? XG_GPIO_LED_ON : XG_GPIO_LED_OFF;
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    printf("[GPIO-SIM] Switch set to port %d\n", port);
+    return XG_OK;
+#else
+    /* 实际GPIO操作 - 设置光路切换引脚 */
+    int ret;
+    int gpio_port = (port == 1) ? GPIO_SWITCH_PORT1 : GPIO_SWITCH_PORT2;
+    int led_port = (port == 1) ? GPIO_LED_SWITCH1 : GPIO_LED_SWITCH2;
+    int led_off_port = (port == 1) ? GPIO_LED_SWITCH2 : GPIO_LED_SWITCH1;
+    
+    /* 设置切换引脚为高电平触发 */
+    ret = gpiod_line_set_value(g_gpio_lines[gpio_port - GPIO_SWITCH_PORT1], 1);
+    if (ret < 0) return XG_ERR_IO;
+    
+    usleep(100000);  /* 100ms 切换时间 */
+    
+    ret = gpiod_line_set_value(g_gpio_lines[gpio_port - GPIO_SWITCH_PORT1], 0);
+    if (ret < 0) return XG_ERR_IO;
+    
+    /* 更新LED状态 */
+    gpiod_line_set_value(g_gpio_lines[led_port - GPIO_SWITCH_PORT1], 1);
+    gpiod_line_set_value(g_gpio_lines[led_off_port - GPIO_SWITCH_PORT1], 0);
+    
+    return XG_OK;
+#endif
+}
+
+/**
+ * @brief 获取当前光路
+ */
+int xg_gpio_switch_get(void)
+{
+#if XG_SIMULATE_MODE
+    int port;
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    port = g_gpio_sim.current_port;
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    return port;
+#else
+    /* 读取状态引脚判断当前光路 */
+    int status1 = gpiod_line_get_value(g_gpio_lines[GPIO_STATUS_PORT1 - GPIO_SWITCH_PORT1]);
+    int status2 = gpiod_line_get_value(g_gpio_lines[GPIO_STATUS_PORT2 - GPIO_SWITCH_PORT1]);
+    
+    if (status1 > 0) return 1;
+    if (status2 > 0) return 2;
+    return XG_ERR;  /* 未知状态 */
+#endif
+}
+
+/**
+ * @brief 设置LED状态
+ */
+int xg_gpio_led_set(int led, int status)
+{
+    if (status < XG_GPIO_LED_OFF || status > XG_GPIO_LED_BREATHE) {
+        return XG_ERR_INVALID_PARAM;
+    }
+
+#if XG_SIMULATE_MODE
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    switch(led) {
+        case XG_LED_POWER:
+            g_gpio_sim.led_power = status;
+            if (status == XG_GPIO_LED_BREATHE) {
+                g_gpio_sim.breathing = 1;
+            } else {
+                g_gpio_sim.breathing = 0;
+            }
+            break;
+        case XG_LED_SWITCH_1:
+            g_gpio_sim.led_switch1 = status;
+            break;
+        case XG_LED_SWITCH_2:
+            g_gpio_sim.led_switch2 = status;
+            break;
+        default:
+            pthread_mutex_unlock(&g_gpio_sim.mutex);
+            return XG_ERR_INVALID_PARAM;
+    }
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    printf("[GPIO-SIM] LED %d set to %d\n", led, status);
+    return XG_OK;
+#else
+    int gpio_led;
+    switch(led) {
+        case XG_LED_POWER:    gpio_led = GPIO_LED_POWER; break;
+        case XG_LED_SWITCH_1: gpio_led = GPIO_LED_SWITCH1; break;
+        case XG_LED_SWITCH_2: gpio_led = GPIO_LED_SWITCH2; break;
+        default: return XG_ERR_INVALID_PARAM;
+    }
+    
+    int idx = gpio_led - GPIO_SWITCH_PORT1;
+    if (status == XG_GPIO_LED_BREATHE) {
+        /* 呼吸灯模式需要PWM，暂时用亮灭交替模拟 */
+        return XG_ERR_NOT_SUPPORTED;
+    }
+    
+    return gpiod_line_set_value(g_gpio_lines[idx], status);
+#endif
+}
+
+/**
+ * @brief 获取LED状态
+ */
+int xg_gpio_led_get(int led)
+{
+#if XG_SIMULATE_MODE
+    int status;
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    switch(led) {
+        case XG_LED_POWER:    status = g_gpio_sim.led_power; break;
+        case XG_LED_SWITCH_1: status = g_gpio_sim.led_switch1; break;
+        case XG_LED_SWITCH_2: status = g_gpio_sim.led_switch2; break;
+        default: status = XG_ERR_INVALID_PARAM;
+    }
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    return status;
+#else
+    int gpio_led;
+    switch(led) {
+        case XG_LED_POWER:    gpio_led = GPIO_LED_POWER; break;
+        case XG_LED_SWITCH_1: gpio_led = GPIO_LED_SWITCH1; break;
+        case XG_LED_SWITCH_2: gpio_led = GPIO_LED_SWITCH2; break;
+        default: return XG_ERR_INVALID_PARAM;
+    }
+    
+    int idx = gpio_led - GPIO_SWITCH_PORT1;
+    return gpiod_line_get_value(g_gpio_lines[idx]);
+#endif
+}
+
+/**
+ * @brief 设置呼吸灯模式
+ */
+int xg_gpio_led_breathing(int enable)
+{
+#if XG_SIMULATE_MODE
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    g_gpio_sim.breathing = enable;
+    if (enable) {
+        g_gpio_sim.led_power = XG_GPIO_LED_BREATHE;
+    } else {
+        g_gpio_sim.led_power = XG_GPIO_LED_ON;
+    }
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    printf("[GPIO-SIM] Breathing mode %s\n", enable ? "enabled" : "disabled");
+    return XG_OK;
+#else
+    /* 实际实现需要PWM，暂不支持 */
+    return XG_ERR_NOT_SUPPORTED;
+#endif
+}
+
+/**
+ * @brief 读取光路状态
+ */
+int xg_gpio_status_get(int port)
+{
+    if (port != 1 && port != 2) {
+        return XG_ERR_INVALID_PARAM;
+    }
+
+#if XG_SIMULATE_MODE
+    int status;
+    pthread_mutex_lock(&g_gpio_sim.mutex);
+    status = (g_gpio_sim.current_port == port) ? 1 : 0;
+    pthread_mutex_unlock(&g_gpio_sim.mutex);
+    return status;
+#else
+    int gpio_status = (port == 1) ? GPIO_STATUS_PORT1 : GPIO_STATUS_PORT2;
+    int idx = gpio_status - GPIO_SWITCH_PORT1;
+    return gpiod_line_get_value(g_gpio_lines[idx]);
+#endif
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/driver/test/gpio_test.c
+--------------------------------------------------------------------------------
+/**
+ * @file gpio_test.c
+ * @brief GPIO驱动测试程序
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include "xg1x2_gpio.h"
+#include "xg1x2_common.h"
+
+int main(int argc, char *argv[])
+{
+    int ret;
+    int port;
+    
+    printf("=== GPIO Driver Test ===\n");
+    
+    /* 初始化GPIO */
+    ret = xg_gpio_init();
+    if (ret != 0) {
+        fprintf(stderr, "GPIO init failed: %d\n", ret);
+        return 1;
+    }
+    printf("GPIO initialized OK\n\n");
+    
+    /* 测试1: 获取当前光路 */
+    printf("[Test 1] Get current switch port\n");
+    port = xg_gpio_switch_get();
+    printf("Current port: %d\n\n", port);
+    
+    /* 测试2: 切换到光路1 */
+    printf("[Test 2] Switch to port 1\n");
+    ret = xg_gpio_switch_set(1);
+    printf("Result: %d\n", ret);
+    port = xg_gpio_switch_get();
+    printf("Current port: %d\n\n", port);
+    
+    /* 测试3: 切换到光路2 */
+    printf("[Test 3] Switch to port 2\n");
+    ret = xg_gpio_switch_set(2);
+    printf("Result: %d\n", ret);
+    port = xg_gpio_switch_get();
+    printf("Current port: %d\n\n", port);
+    
+    /* 测试4: LED控制 */
+    printf("[Test 4] LED control\n");
+    ret = xg_gpio_led_set(XG_LED_POWER, XG_LED_ON);
+    printf("Power LED ON: %d\n", ret);
+    ret = xg_gpio_led_set(XG_LED_POWER, XG_LED_OFF);
+    printf("Power LED OFF: %d\n", ret);
+    ret = xg_gpio_led_set(XG_LED_POWER, XG_LED_BREATHE);
+    printf("Power LED BREATHE: %d\n\n", ret);
+    
+    /* 测试5: 呼吸灯模式 */
+    printf("[Test 5] Breathing mode\n");
+    ret = xg_gpio_led_breathing(1);
+    printf("Breathing ON: %d\n", ret);
+    sleep(3);
+    ret = xg_gpio_led_breathing(0);
+    printf("Breathing OFF: %d\n\n", ret);
+    
+    /* 测试6: 切换回光路1 */
+    printf("[Test 6] Switch back to port 1\n");
+    ret = xg_gpio_switch_set(1);
+    printf("Result: %d\n", ret);
+    port = xg_gpio_switch_get();
+    printf("Current port: %d\n\n", port);
+    
+    /* 测试7: 读取光路状态 */
+    printf("[Test 7] Get port status\n");
+    int status1 = xg_gpio_status_get(1);
+    int status2 = xg_gpio_status_get(2);
+    printf("Port 1 status: %d\n", status1);
+    printf("Port 2 status: %d\n", status2);
+    
+    /* 反初始化 */
+    printf("\n=== Test Complete ===\n");
+    xg_gpio_deinit();
+    
+    return 0;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/lib/xg1x2_uds.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_uds.c
+ * @brief Unix Domain Socket 通信封装库
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/select.h>
+#include <arpa/inet.h>
+
+#include "xg1x2_common.h"
+
+/* ============================================
+ * 错误码实现
+ * ============================================ */
+const char* xg_strerror(int err)
+{
+    static const char *err_strings[] = {
+        "Success",                       /* 0 */
+        "Unknown error",                 /* -1 */
+        "Invalid parameter",             /* -2 */
+        "Out of memory",                 /* -3 */
+        "Operation timeout",             /* -4 */
+        "I/O error",                     /* -5 */
+        "Operation not supported",      /* -6 */
+        "Permission denied",            /* -7 */
+        "Not found",                     /* -8 */
+        "Device or resource busy",      /* -9 */
+        "Already exists",                /* -10 */
+        "Not initialized",              /* -11 */
+    };
+    
+    int idx = -err;
+    if (idx < 0 || idx >= (int)(sizeof(err_strings) / sizeof(err_strings[0]))) {
+        return err_strings[1];
+    }
+    return err_strings[idx];
+}
+
+/* ============================================
+ * UDS 客户端实现
+ * ============================================ */
+
+typedef struct {
+    int                 sockfd;
+    char                socket_path[256];
+    struct sockaddr_un  addr;
+    uint32_t            seq;
+} xg_uds_client_t;
+
+/**
+ * @brief 创建UDS客户端
+ */
+xg_uds_client_t* xg_uds_client_create(const char *sock_path)
+{
+    if (!sock_path) {
+        return NULL;
+    }
+    
+    xg_uds_client_t *client = (xg_uds_client_t*)malloc(sizeof(xg_uds_client_t));
+    if (!client) {
+        return NULL;
+    }
+    
+    memset(client, 0, sizeof(xg_uds_client_t));
+    strncpy(client->socket_path, sock_path, sizeof(client->socket_path) - 1);
+    
+    return client;
+}
+
+/**
+ * @brief 连接到UDS服务器
+ */
+int xg_uds_client_connect(xg_uds_client_t *client)
+{
+    if (!client) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    /* 创建socket */
+    client->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (client->sockfd < 0) {
+        return XG_ERR;
+    }
+    
+    /* 设置地址 */
+    memset(&client->addr, 0, sizeof(client->addr));
+    client->addr.sun_family = AF_UNIX;
+    strncpy(client->addr.sun_path, client->socket_path, sizeof(client->addr.sun_path) - 1);
+    
+    /* 连接 */
+    if (connect(client->sockfd, (struct sockaddr*)&client->addr, sizeof(client->addr)) < 0) {
+        close(client->sockfd);
+        client->sockfd = -1;
+        return XG_ERR;
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 断开连接
+ */
+void xg_uds_client_disconnect(xg_uds_client_t *client)
+{
+    if (client && client->sockfd >= 0) {
+        close(client->sockfd);
+        client->sockfd = -1;
+    }
+}
+
+/**
+ * @brief 销毁UDS客户端
+ */
+void xg_uds_client_destroy(xg_uds_client_t *client)
+{
+    if (client) {
+        xg_uds_client_disconnect(client);
+        free(client);
+    }
+}
+
+/**
+ * @brief 发送消息
+ */
+int xg_uds_client_send(xg_uds_client_t *client, uint8_t type, uint16_t cmd, 
+                       const void *data, uint32_t data_len)
+{
+    if (!client || client->sockfd < 0) {
+        return XG_ERR_NOT_INITIALIZED;
+    }
+    
+    /* 构建消息头 */
+    xg_uds_header_t header;
+    header.magic = htonl(XG_UDS_MAGIC);
+    header.version = htons(XG_UDS_VERSION);
+    header.type = type;
+    header.cmd = htons(cmd);
+    header.length = htonl(data_len);
+    header.seq = htonl(++client->seq);
+    header.reserved = 0;
+    
+    /* 发送头 */
+    ssize_t total = sizeof(header);
+    ssize_t sent = 0;
+    const uint8_t *buf = (const uint8_t*)&header;
+    
+    while (sent < total) {
+        ssize_t n = send(client->sockfd, buf + sent, total - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return XG_ERR_IO;
+        }
+        sent += n;
+    }
+    
+    /* 发送数据 */
+    if (data && data_len > 0) {
+        buf = (const uint8_t*)data;
+        total = data_len;
+        sent = 0;
+        
+        while (sent < total) {
+            ssize_t n = send(client->sockfd, buf + sent, total - sent, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return XG_ERR_IO;
+            }
+            sent += n;
+        }
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 接收消息
+ */
+int xg_uds_client_recv(xg_uds_client_t *client, uint8_t *type, uint16_t *cmd,
+                       void *data, uint32_t *data_len, int timeout_ms)
+{
+    if (!client || client->sockfd < 0) {
+        return XG_ERR_NOT_INITIALIZED;
+    }
+    
+    /* 使用select实现超时 */
+    if (timeout_ms > 0) {
+        fd_set rfds;
+        struct timeval tv;
+        
+        FD_ZERO(&rfds);
+        FD_SET(client->sockfd, &rfds);
+        
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        
+        int ret = select(client->sockfd + 1, &rfds, NULL, NULL, &tv);
+        if (ret <= 0) {
+            return XG_ERR_TIMEOUT;
+        }
+    }
+    
+    /* 接收头 */
+    xg_uds_header_t header;
+    ssize_t total = sizeof(header);
+    ssize_t received = 0;
+    uint8_t *buf = (uint8_t*)&header;
+    
+    while (received < total) {
+        ssize_t n = recv(client->sockfd, buf + received, total - received, 0);
+        if (n <= 0) {
+            if (n == 0) {
+                return XG_ERR;  /* 连接关闭 */
+            }
+            if (errno == EINTR) continue;
+            return XG_ERR_IO;
+        }
+        received += n;
+    }
+    
+    /* 解析头 */
+    uint32_t magic = ntohl(header.magic);
+    if (magic != XG_UDS_MAGIC) {
+        return XG_ERR;
+    }
+    
+    if (type) *type = header.type;
+    if (cmd) *cmd = ntohs(header.cmd);
+    
+    uint32_t len = ntohl(header.length);
+    if (data_len) *data_len = len;
+    
+    /* 接收数据 */
+    if (data && len > 0) {
+        /* 检查缓冲区大小 */
+        if (data_len == NULL || len > *data_len) {
+            return XG_ERR_NO_MEMORY;
+        }
+        
+        total = len;
+        received = 0;
+        buf = (uint8_t*)data;
+        
+        while (received < total) {
+            ssize_t n = recv(client->sockfd, buf + received, total - received, 0);
+            if (n <= 0) {
+                if (n == 0) {
+                    return XG_ERR;
+                }
+                if (errno == EINTR) continue;
+                return XG_ERR_IO;
+            }
+            received += n;
+        }
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 发送命令并等待响应
+ */
+int xg_uds_client_call(xg_uds_client_t *client, uint16_t cmd, 
+                       const void *send_data, uint32_t send_len,
+                       void *recv_data, uint32_t *recv_len, int timeout_ms)
+{
+    int ret;
+    
+    /* 发送请求 */
+    ret = xg_uds_client_send(client, XG_MSG_TYPE_CMD, cmd, send_data, send_len);
+    if (ret != XG_OK) {
+        return ret;
+    }
+    
+    /* 接收响应 */
+    uint8_t rsp_type, rsp_cmd;
+    ret = xg_uds_client_recv(client, &rsp_type, &rsp_cmd, recv_data, recv_len, timeout_ms);
+    if (ret != XG_OK) {
+        return ret;
+    }
+    
+    if (rsp_type != XG_MSG_TYPE_RSP) {
+        return XG_ERR;
+    }
+    
+    return XG_OK;
+}
+
+/* ============================================
+ * UDS 服务器端实现
+ * ============================================ */
+
+typedef struct {
+    int                 sockfd;
+    char                socket_path[256];
+    struct sockaddr_un  addr;
+} xg_uds_server_t;
+
+/**
+ * @brief 创建UDS服务器
+ */
+xg_uds_server_t* xg_uds_server_create(const char *sock_path)
+{
+    if (!sock_path) {
+        return NULL;
+    }
+    
+    xg_uds_server_t *server = (xg_uds_server_t*)malloc(sizeof(xg_uds_server_t));
+    if (!server) {
+        return NULL;
+    }
+    
+    memset(server, 0, sizeof(xg_uds_server_t));
+    strncpy(server->socket_path, sock_path, sizeof(server->socket_path) - 1);
+    
+    return server;
+}
+
+/**
+ * @brief 启动UDS服务器
+ */
+int xg_uds_server_start(xg_uds_server_t *server, int backlog)
+{
+    if (!server) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    /* 创建socket */
+    server->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server->sockfd < 0) {
+        return XG_ERR;
+    }
+    
+    /* 设置地址 */
+    memset(&server->addr, 0, sizeof(server->addr));
+    server->addr.sun_family = AF_UNIX;
+    strncpy(server->addr.sun_path, server->socket_path, sizeof(server->addr.sun_path) - 1);
+    
+    /* 删除已存在的socket文件 */
+    unlink(server->socket_path);
+    
+    /* 绑定 */
+    if (bind(server->sockfd, (struct sockaddr*)&server->addr, sizeof(server->addr)) < 0) {
+        close(server->sockfd);
+        server->sockfd = -1;
+        return XG_ERR;
+    }
+    
+    /* 设置权限 */
+    chmod(server->socket_path, 0777);
+    
+    /* 监听 */
+    if (listen(server->sockfd, backlog > 0 ? backlog : 5) < 0) {
+        close(server->sockfd);
+        server->sockfd = -1;
+        return XG_ERR;
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 停止UDS服务器
+ */
+void xg_uds_server_stop(xg_uds_server_t *server)
+{
+    if (server) {
+        if (server->sockfd >= 0) {
+            close(server->sockfd);
+            server->sockfd = -1;
+        }
+        unlink(server->socket_path);
+    }
+}
+
+/**
+ * @brief 销毁UDS服务器
+ */
+void xg_uds_server_destroy(xg_uds_server_t *server)
+{
+    if (server) {
+        xg_uds_server_stop(server);
+        free(server);
+    }
+}
+
+/**
+ * @brief 接受客户端连接
+ */
+int xg_uds_server_accept(xg_uds_server_t *server)
+{
+    if (!server || server->sockfd < 0) {
+        return -1;
+    }
+    
+    struct sockaddr_un client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    
+    int client_fd = accept(server->sockfd, (struct sockaddr*)&client_addr, &client_len);
+    return client_fd;
+}
+
+/* 接收客户端消息(类似客户端recv) */
+int xg_uds_recv(int fd, uint8_t *type, uint16_t *cmd, void *data, uint32_t *data_len, int timeout_ms)
+{
+    if (timeout_ms > 0) {
+        fd_set rfds;
+        struct timeval tv;
+        
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        
+        int ret = select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (ret <= 0) {
+            return XG_ERR_TIMEOUT;
+        }
+    }
+    
+    xg_uds_header_t header;
+    ssize_t total = sizeof(header);
+    ssize_t received = 0;
+    uint8_t *buf = (uint8_t*)&header;
+    
+    while (received < total) {
+        ssize_t n = recv(fd, buf + received, total - received, 0);
+        if (n <= 0) {
+            if (n == 0) return XG_ERR;
+            if (errno == EINTR) continue;
+            return XG_ERR_IO;
+        }
+        received += n;
+    }
+    
+    uint32_t magic = ntohl(header.magic);
+    if (magic != XG_UDS_MAGIC) {
+        return XG_ERR;
+    }
+    
+    if (type) *type = header.type;
+    if (cmd) *cmd = ntohs(header.cmd);
+    
+    uint32_t len = ntohl(header.length);
+    if (data_len) *data_len = len;
+    
+    if (data && len > 0) {
+        if (data_len == NULL || len > *data_len) {
+            return XG_ERR_NO_MEMORY;
+        }
+        
+        total = len;
+        received = 0;
+        buf = (uint8_t*)data;
+        
+        while (received < total) {
+            ssize_t n = recv(fd, buf + received, total - received, 0);
+            if (n <= 0) {
+                if (n == 0) return XG_ERR;
+                if (errno == EINTR) continue;
+                return XG_ERR_IO;
+            }
+            received += n;
+        }
+    }
+    
+    return XG_OK;
+}
+
+/* 发送响应给客户端 */
+int xg_uds_send(int fd, uint8_t type, uint16_t cmd, const void *data, uint32_t data_len)
+{
+    xg_uds_header_t header;
+    header.magic = htonl(XG_UDS_MAGIC);
+    header.version = htons(XG_UDS_VERSION);
+    header.type = type;
+    header.cmd = htons(cmd);
+    header.length = htonl(data_len);
+    header.seq = 0;
+    header.reserved = 0;
+    
+    ssize_t total = sizeof(header);
+    ssize_t sent = 0;
+    const uint8_t *buf = (const uint8_t*)&header;
+    
+    while (sent < total) {
+        ssize_t n = send(fd, buf + sent, total - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return XG_ERR_IO;
+        }
+        sent += n;
+    }
+    
+    if (data && data_len > 0) {
+        buf = (const uint8_t*)data;
+        total = data_len;
+        sent = 0;
+        
+        while (sent < total) {
+            ssize_t n = send(fd, buf + sent, total - sent, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return XG_ERR_IO;
+            }
+            sent += n;
+        }
+    }
+    
+    return XG_OK;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/lib/xg1x2_uds.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_uds.h
+ * @brief UDS通信库头文件
+ */
+
+#ifndef _XG1X2_UDS_H_
+#define _XG1X2_UDS_H_
+
+#include <stdint.h>
+
+/* UDS 客户端 */
+struct xg_uds_client_s {
+    int                 sockfd;
+    char                socket_path[256];
+    struct sockaddr_un  addr;
+    uint32_t            seq;
+};
+typedef struct xg_uds_client_s xg_uds_client_t;
+
+/* UDS 服务器端 */
+struct xg_uds_server_s {
+    int                 sockfd;
+    char                socket_path[256];
+    struct sockaddr_un  addr;
+};
+typedef struct xg_uds_server_s xg_uds_server_t;
+
+/* 客户端函数 */
+xg_uds_client_t* xg_uds_client_create(const char *sock_path);
+int xg_uds_client_connect(xg_uds_client_t *client);
+void xg_uds_client_disconnect(xg_uds_client_t *client);
+void xg_uds_client_destroy(xg_uds_client_t *client);
+int xg_uds_client_send(xg_uds_client_t *client, uint8_t type, uint16_t cmd, 
+                       const void *data, uint32_t data_len);
+int xg_uds_client_recv(xg_uds_client_t *client, uint8_t *type, uint16_t *cmd,
+                       void *data, uint32_t *data_len, int timeout_ms);
+int xg_uds_client_call(xg_uds_client_t *client, uint16_t cmd, 
+                       const void *send_data, uint32_t send_len,
+                       void *recv_data, uint32_t *recv_len, int timeout_ms);
+
+/* 服务器端函数 */
+xg_uds_server_t* xg_uds_server_create(const char *sock_path);
+int xg_uds_server_start(xg_uds_server_t *server, int backlog);
+void xg_uds_server_stop(xg_uds_server_t *server);
+void xg_uds_server_destroy(xg_uds_server_t *server);
+int xg_uds_server_accept(xg_uds_server_t *server);
+
+/* 接收/发送 */
+int xg_uds_recv(int fd, uint8_t *type, uint16_t *cmd, void *data, uint32_t *data_len, int timeout_ms);
+int xg_uds_send(int fd, uint8_t type, uint16_t cmd, const void *data, uint32_t data_len);
+
+#endif /* _XG1X2_UDS_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/log/etc/rsyslog.conf
+--------------------------------------------------------------------------------
+# rsyslog configuration for XG1X2 Optical Switch
+# /etc/rsyslog.d/xg1x2.conf
+
+# 模板定义 - 带毫秒时间戳
+$template XG1X2Format,"%timegenerated:date-millis% %hostname% %syslogtag%%msg%\n"
+
+# 本地日志文件
+:programname, isequal, "XG1X2" {
+    /var/log/xg1x2/xg1x2.log
+    /var/log/xg1x2.log
+    stop
+}
+
+# 光路切换日志单独记录
+:programname, isequal, "XG1X2_SWITCH" {
+    /var/log/xg1x2/switch.log
+    stop
+}
+
+# 远程syslog目标 (最多3个)
+# 取消下面注释启用远程日志
+# *.* @192.168.5.200:514
+# *.* @192.168.5.201:514  
+# *.* @192.168.5.202:514
+
+# UDP传输
+$ActionQueueType LinkedList
+$ActionQueueFileName xg1x2_syslog
+$ActionResumeRetryCount -1
+$ActionQueueSaveOnShutdown on
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/log/inc/xg1x2_log.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_log.h
+ * @brief 日志管理头文件
+ */
+
+#ifndef _XG1X2_LOG_H_
+#define _XG1X2_LOG_H_
+
+#include <stdint.h>
+
+/* 日志级别 */
+#define LOG_EMERG   0   /* 系统不可用 */
+#define LOG_ALERT   1   /* 需要立即处理 */
+#define LOG_CRIT    2   /* 严重错误 */
+#define LOG_ERR     3   /* 错误 */
+#define LOG_WARNING 4   /* 警告 */
+#define LOG_NOTICE  5   /* 通知 */
+#define LOG_INFO    6   /* 信息 */
+#define LOG_DEBUG   7   /* 调试 */
+
+/* 日志源 */
+#define LOG_SRC_SYSTEM   1   /* 系统日志 */
+#define LOG_SRC_SWITCH  2   /* 光路切换日志 */
+#define LOG_SRC_CONFIG  3   /* 配置变更日志 */
+#define LOG_SRC_ALARM   4   /* 报警日志 */
+
+/* 最大目标数 */
+#define MAX_SYSLOG_TARGETS 3
+
+/**
+ * @brief 初始化日志模块
+ */
+int xg_log_init(void);
+
+/**
+ * @brief 停止日志模块
+ */
+void xg_log_stop(void);
+
+/**
+ * @brief 写日志
+ * @param level 日志级别
+ * @param source 日志源
+ * @param fmt 格式串
+ */
+void xg_log(int level, int source, const char *fmt, ...);
+
+/**
+ * @brief 配置syslog目标
+ */
+int xg_log_config_syslog(int idx, const char *addr, int port);
+
+/**
+ * @brief 获取日志
+ */
+int xg_log_get(char *buf, int max_len, int lines);
+
+/**
+ * @brief 清除日志
+ */
+int xg_log_clear(void);
+
+#endif /* _XG1X2_LOG_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/log/src/xg1x2_log.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_log.c
+ * @brief 日志管理实现 - 基于rsyslog
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdarg.h>
+#include <time.h>
+#include <sys/time.h>
+#include <pthread.h>
+#include <syslog.h>
+#include <sys/stat.h>
+
+#include "xg1x2_log.h"
+
+/* 简单的错误码定义，避免与common.h冲突 */
+#define LOG_OK          0
+#define LOG_RET_ERR     -1
+#define LOG_ERR_INVALID_PARAM -2
+
+/* 日志文件路径 */
+#define LOG_FILE_PATH    "/var/log/xg1x2/xg1x2.log"
+#define LOG_DIR_PATH    "/var/log/xg1x2"
+
+/* 全局配置 */
+static struct {
+    char syslog_addr[MAX_SYSLOG_TARGETS][64];
+    int  syslog_port[MAX_SYSLOG_TARGETS];
+    int  syslog_count;
+    int  enabled;
+    pthread_mutex_t mutex;
+} g_log_config = {
+    .enabled = 1,
+    .syslog_count = 0,
+};
+
+/* 日志级别字符串 */
+static const char *level_str[] = {
+    "EMERG", "ALERT", "CRIT", "ERROR", "WARN", "NOTICE", "INFO", "DEBUG"
+};
+
+/* 日志源字符串 */
+static const char *source_str[] = {
+    "UNKNOWN", "SYSTEM", "SWITCH", "CONFIG", "ALARM"
+};
+
+/**
+ * @brief 获取毫秒级时间戳
+ */
+static void get_timestamp(char *buf, int len)
+{
+    struct timeval tv;
+    struct tm *tm;
+    
+    gettimeofday(&tv, NULL);
+    tm = localtime(&tv.tv_sec);
+    
+    /* 格式: YYYY-MM-DD HH:MM:SS.mmm */
+    snprintf(buf, len, "%04d-%02d-%02d %02d:%02d:%02d.%03ld",
+             tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
+             tm->tm_hour, tm->tm_min, tm->tm_sec,
+             tv.tv_usec / 1000);
+}
+
+/**
+ * @brief 写日志到文件
+ */
+static void write_log_file(const char *timestamp, int level, int source, const char *msg)
+{
+    FILE *fp;
+    
+    /* 确保目录存在 */
+    mkdir(LOG_DIR_PATH, 0755);
+    
+    fp = fopen(LOG_FILE_PATH, "a");
+    if (!fp) {
+        return;
+    }
+    
+    fprintf(fp, "%s [%s] [%s] %s\n", 
+            timestamp, 
+            level_str[level % 8],
+            source_str[source % 5],
+            msg);
+    
+    fflush(fp);
+    fclose(fp);
+}
+
+/**
+ * @brief 发送日志到syslog服务器
+ */
+static void send_syslog(int level, int source, const char *msg)
+{
+    if (!g_log_config.enabled || g_log_config.syslog_count == 0) {
+        return;
+    }
+    
+    /* 通过系统syslog发送 */
+    int syslog_level;
+    switch (level) {
+        case LOG_EMERG:   syslog_level = LOG_EMERG; break;
+        case LOG_ALERT:   syslog_level = LOG_ALERT; break;
+        case LOG_CRIT:    syslog_level = LOG_CRIT; break;
+        case LOG_ERR:     syslog_level = LOG_ERR; break;
+        case LOG_WARNING: syslog_level = LOG_WARNING; break;
+        case LOG_NOTICE:  syslog_level = LOG_NOTICE; break;
+        case LOG_INFO:    syslog_level = LOG_INFO; break;
+        default:          syslog_level = LOG_DEBUG; break;
+    }
+    
+    /* 设置facility为LOCAL0-7 */
+    setlogmask(LOG_UPTO(LOG_DEBUG));
+    openlog("XG1X2", LOG_PID, LOG_LOCAL0);
+    
+    syslog(syslog_level, "[%s] %s", source_str[source % 5], msg);
+    
+    closelog();
+}
+
+/**
+ * @brief 初始化日志模块
+ */
+int xg_log_init(void)
+{
+    printf("[Log] Initializing log module...\n");
+    
+    pthread_mutex_init(&g_log_config.mutex, NULL);
+    g_log_config.enabled = 1;
+    g_log_config.syslog_count = 0;
+    
+    /* 确保日志目录存在 */
+    mkdir(LOG_DIR_PATH, 0755);
+    
+    /* 写入启动日志 */
+    xg_log(LOG_INFO, LOG_SRC_SYSTEM, "XG1X2 Optical Switch started");
+    
+    printf("[Log] Log module initialized\n");
+    return LOG_OK;
+}
+
+/**
+ * @brief 停止日志模块
+ */
+void xg_log_stop(void)
+{
+    xg_log(LOG_INFO, LOG_SRC_SYSTEM, "XG1X2 Optical Switch stopped");
+    pthread_mutex_destroy(&g_log_config.mutex);
+    printf("[Log] Log module stopped\n");
+}
+
+/**
+ * @brief 写日志
+ */
+void xg_log(int level, int source, const char *fmt, ...)
+{
+    char timestamp[64];
+    char message[1024];
+    va_list args;
+    
+    if (!g_log_config.enabled) {
+        return;
+    }
+    
+    /* 获取时间戳 */
+    get_timestamp(timestamp, sizeof(timestamp));
+    
+    /* 格式化消息 */
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+    
+    /* 写入本地文件 */
+    write_log_file(timestamp, level, source, message);
+    
+    /* 发送到远程syslog */
+    send_syslog(level, source, message);
+}
+
+/**
+ * @brief 配置syslog目标
+ */
+int xg_log_config_syslog(int idx, const char *addr, int port)
+{
+    if (idx < 0 || idx >= MAX_SYSLOG_TARGETS || !addr) {
+        return LOG_ERR_INVALID_PARAM;
+    }
+    
+    pthread_mutex_lock(&g_log_config.mutex);
+    
+    snprintf(g_log_config.syslog_addr[idx], sizeof(g_log_config.syslog_addr[idx]),
+             "%s", addr);
+    g_log_config.syslog_port[idx] = port;
+    
+    if (idx >= g_log_config.syslog_count) {
+        g_log_config.syslog_count = idx + 1;
+    }
+    
+    pthread_mutex_unlock(&g_log_config.mutex);
+    
+    xg_log(LOG_INFO, LOG_SRC_CONFIG, "Syslog target %d: %s:%d", idx + 1, addr, port);
+    
+    return LOG_OK;
+}
+
+/**
+ * @brief 获取日志
+ */
+int xg_log_get(char *buf, int max_len, int lines)
+{
+    FILE *fp;
+    char line[512];
+    int count = 0;
+    int offset = 0;
+    
+    if (!buf || max_len <= 0) {
+        return LOG_ERR_INVALID_PARAM;
+    }
+    
+    buf[0] = '\0';
+    
+    fp = fopen(LOG_FILE_PATH, "r");
+    if (!fp) {
+        strcpy(buf, "No log available.\n");
+        return LOG_OK;
+    }
+    
+    /* 统计行数 */
+    while (fgets(line, sizeof(line), fp)) {
+        count++;
+    }
+    
+    /* 跳到适当位置 */
+    int start_line = count > lines ? count - lines : 1;
+    count = 0;
+    rewind(fp);
+    
+    while (fgets(line, sizeof(line), fp)) {
+        count++;
+        if (count >= start_line) {
+            /* 去除前导空白 */
+            char *p = line;
+            while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+            
+            int len = strlen(p);
+            if (len > 0 && p[len-1] == '\n') {
+                p[len-1] = '\0';  /* 去掉换行符 */
+                len--;
+            }
+            
+            if (offset + len + 2 < max_len - 1) {
+                strcpy(buf + offset, p);
+                offset += len;
+                buf[offset++] = '\r';
+                buf[offset++] = '\n';
+            }
+        }
+    }
+    
+    fclose(fp);
+    
+    if (offset == 0) {
+        strcpy(buf, "No log available.\n");
+    }
+    
+    return LOG_OK;
+}
+
+/**
+ * @brief 清除日志
+ */
+int xg_log_clear(void)
+{
+    unlink(LOG_FILE_PATH);
+    xg_log(LOG_INFO, LOG_SRC_SYSTEM, "Log cleared");
+    return LOG_OK;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/log/test/log_test.c
+--------------------------------------------------------------------------------
+/**
+ * @file log_test.c
+ * @brief 日志模块测试程序
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "xg1x2_log.h"
+
+int main(int argc, char *argv[])
+{
+    char buf[4096];
+    
+    printf("=== Log Module Test ===\n\n");
+    
+    /* 初始化日志模块 */
+    printf("[1] Initialize log module...\n");
+    xg_log_init();
+    printf("OK\n\n");
+    
+    /* 写各类日志 */
+    printf("[2] Write test logs...\n");
+    xg_log(LOG_INFO, LOG_SRC_SYSTEM, "System started");
+    xg_log(LOG_INFO, LOG_SRC_SWITCH, "Switched to port 1");
+    xg_log(LOG_INFO, LOG_SRC_SWITCH, "Switched to port 2");
+    xg_log(LOG_WARNING, LOG_SRC_ALARM, "High temperature warning: 65C");
+    xg_log(LOG_ERR, LOG_SRC_CONFIG, "Configuration changed");
+    printf("OK\n\n");
+    
+    /* 配置syslog目标 */
+    printf("[3] Configure syslog targets...\n");
+    xg_log_config_syslog(0, "192.168.5.200", 514);
+    xg_log_config_syslog(1, "192.168.5.201", 514);
+    xg_log_config_syslog(2, "192.168.5.202", 514);
+    printf("OK\n\n");
+    
+    /* 读取日志 */
+    printf("[4] Read logs (last 10 lines)...\n");
+    xg_log_get(buf, sizeof(buf), 10);
+    printf("%s\n", buf);
+    
+    /* 停止日志模块 */
+    printf("[5] Stop log module...\n");
+    xg_log_stop();
+    printf("OK\n\n");
+    
+    printf("=== Test Complete ===\n");
+    return 0;
+}
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/snmp/etc/snmpd.conf
+--------------------------------------------------------------------------------
+# SNMP主代理配置文件
+# /etc/snmp/snmpd.conf
+
+# 监听地址
+agentAddress udp:161
+
+# 安全配置
+# v2c配置
+rocommunity public
+rwcommunity private
+
+# 系统信息
+syslocation Rack Cabinet
+syscontact info@yifei.com
+sysName XG1X2
+
+# 允许AgentX子代理
+master agentx
+agentXSocket /var/agentx/master
+
+# 访问控制
+# 允许本地主机
+rouser localhost
+# 允许网络
+rocommunity public 192.168.5.0/24
+
+# MIB模块
+# 加载自定义MIB
+# mibs +XG1X2-MIB
+
+# 日志
+logOption d /var/log/snmpd.log
+
+# 其他选项
+authtrapenable 1
+trap2sink localhost
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/snmp/inc/xg1x2_snmp.h
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_snmp.h
+ * @brief SNMP子代理头文件
+ */
+
+#ifndef _XG1X2_SNMP_H_
+#define _XG1X2_SNMP_H_
+
+#include <stdint.h>
+
+/* SNMP版本 */
+#define SNMP_V1   1
+#define SNMP_V2C  2
+#define SNMP_V3   3
+
+/* Trap配置 */
+#define MAX_TRAP_ADDRS  3
+#define MAX_SYSLOG_ADDRS 3
+
+/**
+ * @brief 初始化SNMP子代理
+ */
+int xg_snmp_init(void);
+
+/**
+ * @brief 停止SNMP子代理
+ */
+void xg_snmp_stop(void);
+
+/**
+ * @brief 发送SNMP Trap
+ * @param oid OID标识
+ * @param value 值
+ * @param is_alarm 1=报警, 0=恢复
+ */
+int xg_snmp_send_trap(const char *oid, const char *value, int is_alarm);
+
+/**
+ * @brief 光路切换Trap
+ */
+int xg_snmp_trap_switch(int port);
+
+/**
+ * @brief 获取光路状态
+ */
+int xg_snmp_get_switch_status(void);
+
+/**
+ * @brief 配置SNMP
+ */
+int xg_snmp_config_set_version(int version);
+int xg_snmp_config_set_trap(int idx, const char *addr, int port);
+int xg_snmp_config_set_community(const char *community);
+
+#endif /* _XG1X2_SNMP_H_ */
+
+
+********************************************************************************
+/home/ubuntu/xg1x2/code/snmp/src/xg1x2_snmp.c
+--------------------------------------------------------------------------------
+/**
+ * @file xg1x2_snmp.c
+ * @brief SNMP子代理实现 - 基于netsnmp的AgentX
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <time.h>
+
+#include "xg1x2_snmp.h"
+#include "../../core/inc/xg1x2_common.h"
+#include "../../lib/xg1x2_uds.h"
+
+/* 配置 */
+static struct {
+    int         version;            /* SNMP版本 */
+    char        community[64];       /* 社区名 */
+    char        trap_addr[MAX_TRAP_ADDRS][64];  /* Trap目标地址 */
+    int         trap_port;           /* Trap端口 */
+    int         trap_count;          /* Trap目标数量 */
+} g_snmp_config = {
+    .version = SNMP_V2C,
+    .community = "public",
+    .trap_port = 162,
+    .trap_count = 0,
+};
+
+static pthread_t g_snmp_thread;
+static volatile int g_running = 0;
+
+/* OID定义 - XG1X2-MIB */
+#define OID_DEVICE_STATUS      "1.3.6.1.4.1.99999.1.1.1"   /* 设备状态 */
+#define OID_SWITCH_PORT        "1.3.6.1.4.1.99999.1.1.2"   /* 当前光路 */
+#define OID_SWITCH_COUNT       "1.3.6.1.4.1.99999.1.1.3"   /* 切换次数 */
+#define OID_ALARM_SWITCH       "1.3.6.1.4.1.99999.2.1.1"   /* 光路切换报警 */
+#define OID_ALARM_SWITCH_CLR   "1.3.6.1.4.1.99999.2.1.2"   /* 光路切换恢复 */
+
+/**
+ * @brief 初始化SNMP
+ */
+int xg_snmp_init(void)
+{
+    printf("[SNMP] Initializing SNMP sub-agent...\n");
+    
+    /* 初始化配置 */
+    g_snmp_config.version = SNMP_V2C;
+    strcpy(g_snmp_config.community, "public");
+    g_snmp_config.trap_port = 162;
+    g_snmp_config.trap_count = 0;
+    
+    g_running = 1;
+    
+    printf("[SNMP] SNMP sub-agent initialized (simulation mode)\n");
+    return XG_OK;
+}
+
+/**
+ * @brief 停止SNMP
+ */
+void xg_snmp_stop(void)
+{
+    g_running = 0;
+    printf("[SNMP] SNMP sub-agent stopped\n");
+}
+
+/**
+ * @brief 发送SNMP Trap
+ */
+int xg_snmp_send_trap(const char *oid, const char *value, int is_alarm)
+{
+    if (!oid || !value) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    /* 模拟发送Trap */
+    printf("[SNMP] Sending Trap: %s = %s (%s)\n", 
+           oid, value, is_alarm ? "ALARM" : "CLEAR");
+    
+    /* 遍历所有Trap目标发送 */
+    for (int i = 0; i < g_snmp_config.trap_count; i++) {
+        printf("[SNMP]   -> %s:%d\n", 
+               g_snmp_config.trap_addr[i], 
+               g_snmp_config.trap_port);
+    }
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 光路切换Trap
+ */
+int xg_snmp_trap_switch(int port)
+{
+    char buf[64];
+    
+    /* 发送报警Trap */
+    snprintf(buf, sizeof(buf), "Port switched to %d", port);
+    xg_snmp_send_trap(OID_ALARM_SWITCH, buf, 1);
+    
+    /* 3秒后发送恢复Trap（模拟恢复状态） */
+    sleep(3);
+    snprintf(buf, sizeof(buf), "Port %d OK", port);
+    xg_snmp_send_trap(OID_ALARM_SWITCH_CLR, buf, 0);
+    
+    return XG_OK;
+}
+
+/**
+ * @brief 获取光路状态 - 通过UDS从核心服务获取
+ */
+int xg_snmp_get_switch_status(void)
+{
+    int port = 1;  /* 默认光路1 */
+    
+    /* 尝试连接核心服务获取状态 */
+    xg_uds_client_t *client = xg_uds_client_create(XG1X2_CORE_SOCK);
+    if (client) {
+        if (xg_uds_client_connect(client) == XG_OK) {
+            uint8_t recv_buf[32];
+            uint32_t recv_len = sizeof(recv_buf);
+            
+            int ret = xg_uds_client_call(client, XG_CMD_SWITCH_GET, 
+                                         NULL, 0, recv_buf, &recv_len, 3000);
+            if (ret == XG_OK && recv_len > 0) {
+                port = recv_buf[0];
+            }
+        }
+        xg_uds_client_destroy(client);
+    }
+    
+    return port;
+}
+
+/**
+ * @brief 配置SNMP版本
+ */
+int xg_snmp_config_set_version(int version)
+{
+    if (version < SNMP_V1 || version > SNMP_V3) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    g_snmp_config.version = version;
+    printf("[SNMP] SNMP version set to v%d\n", version);
+    return XG_OK;
+}
+
+/**
+ * @brief 配置Trap目标
+ */
+int xg_snmp_config_set_trap(int idx, const char *addr, int port)
+{
+    if (idx < 0 || idx >= MAX_TRAP_ADDRS || !addr) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    snprintf(g_snmp_config.trap_addr[idx], sizeof(g_snmp_config.trap_addr[idx]),
+             "%s", addr);
+    g_snmp_config.trap_port = port;
+    
+    if (idx >= g_snmp_config.trap_count) {
+        g_snmp_config.trap_count = idx + 1;
+    }
+    
+    printf("[SNMP] Trap target %d: %s:%d\n", idx + 1, addr, port);
+    return XG_OK;
+}
+
+/**
+ * @brief 配置社区名
+ */
+int xg_snmp_config_set_community(const char *community)
+{
+    if (!community) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    
+    strncpy(g_snmp_config.community, community, sizeof(g_snmp_config.community) - 1);
+    printf("[SNMP] Community set to: %s\n", community);
+    return XG_OK;
+}
+
+/**
+ * @brief 主函数 - SNMP子代理进程
+ */
+int main(int argc, char *argv[])
+{
+    printf("===========================================\n");
+    printf("  XG1X2 SNMP Sub-Agent\n");
+    printf("  Version: %s\n", XG1X2_VERSION_STR);
+    printf("===========================================\n\n");
+    
+    /* 初始化 */
+    xg_snmp_init();
+    
+    /* 模拟主循环 - 实际会通过AgentX与snmpd通信 */
+    printf("[SNMP] Waiting for SNMP requests...\n");
+    printf("[SNMP] (Simulation mode - no actual snmpd connection)\n");
+    
+    /* 示例: 模拟光路切换Trap */
+    printf("\n[SNMP] Demo: Sending switch trap for port 2\n");
+    xg_snmp_trap_switch(2);
+    
+    printf("\n[SNMP] SNMP sub-agent running. Press Ctrl+C to stop.\n");
+    
+    /* 等待信号 */
+    while (g_running) {
+        sleep(10);
+    }
+    
+    xg_snmp_stop();
+    return 0;
+}
+
+

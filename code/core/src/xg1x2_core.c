@@ -642,50 +642,6 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
             break;
         }
 
-        case XG_CMD_NTP_SET_SERVER: {
-            if (in_data && in_len > 0 && in_len < (int)sizeof(tmp)) {
-                char _server[64] = {0};
-                memcpy(_server, in_data, in_len);
-                xg_ntp_set_server(_server);
-                snprintf(tmp, sizeof(tmp), "NTP server set to %s", _server);
-                ret = XG_OK;
-            } else {
-                ret = XG_ERR_INVALID_PARAM;
-            }
-            break;
-        }
-
-        case XG_CMD_NTP_SET_INTERVAL: {
-            if (in_data && in_len >= (int)sizeof(int)) {
-                int interval = *(int*)in_data;
-                if (interval <= 0) interval = 600;
-                /* 同时更新配置并持久化 */
-                xg_device_config_t *cfg = xg_config_get();
-                if (cfg) {
-                    pthread_mutex_lock(&g_config_mutex);
-                    cfg->ntp_interval = interval;
-                    pthread_mutex_unlock(&g_config_mutex);
-                }
-                xg_config_save();
-                xg_ntp_set_interval(interval);
-                ret = XG_OK;
-            } else {
-                ret = XG_ERR_INVALID_PARAM;
-            }
-            break;
-        }
-
-        case XG_CMD_NTP_ENABLE: {
-            int enable = 1;
-            if (in_data && in_len >= (int)sizeof(int)) {
-                enable = *(int*)in_data;
-            }
-            xg_ntp_enable(enable);
-            snprintf(tmp, sizeof(tmp), enable ? "NTP enabled" : "NTP disabled");
-            ret = XG_OK;
-            break;
-        }
-
         case XG_CMD_NTP_SET_TIMEZONE: {
             if (in_data && in_len > 0) {
                 static char _tz[32] = {0};
@@ -807,36 +763,6 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
         }
 
         case XG_CMD_FW_VERIFY: {
-            /* data = "filepath\0hash_type(1B)\0expected_hash\0" */
-           /* char path[256] = {0};
-            xg_upg_hash_type_t ht = XG_UPG_HASH_NONE;
-            char expected[128] = {0};
-            if (in_data && in_len > 0) {
-                int pos = 0;
-               
-                int i = 0;
-                while (pos < (int)in_len && i < 255 && ((const char*)in_data)[pos] != '\0') {
-                    path[i++] = ((const char*)in_data)[pos++];
-                }
-                path[i] = '\0';
-                pos++; 
-                
-                if (pos < (int)in_len) {
-                    ht = (xg_upg_hash_type_t)((const uint8_t*)in_data)[pos];
-                    pos++; 
-                }
-                
-                i = 0;
-                while (pos < (int)in_len && i < 127 && ((const char*)in_data)[pos] != '\0') {
-                    expected[i++] = ((const char*)in_data)[pos++];
-                }
-                expected[i] = '\0';
-            }
-            printf("[Core] FW_VERIFY: path=%s type=%d expected=%s\n", path, ht, expected);
-            ret = xg1x2_upgrade_verify(
-                path[0] ? path : NULL,
-                ht,
-                expected[0] ? expected : NULL);*/
             ret = do_verify(DOWNLOAD_UPGRADE_FILE_PATH);
             snprintf(tmp, sizeof(tmp), "%s",
                      ret == XG_UPG_OK ? "Verify OK" : "Verify failed");
@@ -844,18 +770,6 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
         }
 
         case XG_CMD_FW_APPLY: {
-            /* data = "filepath\0" */
-           /* char path[256] = {0};
-            if (in_data && in_len > 0) {
-                int i = 0;
-                while (i < 255 && i < (int)in_len && ((const char*)in_data)[i] != '\0') {
-                    path[i] = ((const char*)in_data)[i];
-                    i++;
-                }
-                path[i] = '\0';
-            }
-            printf("[Core] FW_APPLY: path=%s\n", path);
-            ret = xg1x2_upgrade_apply(path[0] ? path : NULL);*/
             ret = do_apply();
             snprintf(tmp, sizeof(tmp), "%s",
                      ret == XG_UPG_OK ? "Apply OK" : "Apply failed");
@@ -1059,12 +973,11 @@ int main(int argc, char *argv[])
     printf("[Core] Initializing VLAN module...\n");
     xg_vlan_init();
 
-    /* 初始化 NTP 同步模块（从配置读取服务器和时区） */
+    /* 初始化 NTP 同步模块（仅设置时区，chronyd 负责同步） */
     {
         xg_device_config_t *cfg = xg_config_get();
-        printf("[Core] Initializing NTP module (server=%s, tz=%s)...\n",
-               cfg->ntp_server, cfg->timezone);
-        xg_ntp_init(cfg->ntp_server, cfg->timezone, cfg->ntp_interval);
+        printf("[Core] Initializing NTP module (tz=%s)...\n", cfg->timezone);
+        xg_ntp_init(NULL, cfg->timezone, 0);
     }
 
     /* 打开 Trap FIFO（光路切换事件通知） */

@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/select.h>
+#include <time.h>
 #include "xg1x2_config.h"
 
 #include "xg1x2_cli.h"
@@ -196,26 +197,70 @@ static int read_serial_line(int fd, char *buf, int max_len)
  *   4. 命令循环（通过 UDS 执行）
  * ================================================================ */
 
+/* ================================================================
+ * 读取一行（无回显，用于密码输入）
+ * ================================================================ */
+static int read_serial_line_noecho(int fd, char *buf, int max_len)
+{
+    int n = 0;
+    char c;
+
+    while (n < max_len - 1) {
+        ssize_t r = read(fd, &c, 1);
+        if (r <= 0) return -1;
+
+        if (c == '\r' || c == '\n') {
+            struct timeval tv = {0, 100000};
+            fd_set rfds; FD_ZERO(&rfds); FD_SET(fd, &rfds);
+            if (select(fd + 1, &rfds, NULL, NULL, &tv) > 0) {
+                char dummy; read(fd, &dummy, 1);
+            }
+            write(fd, "\r\n", 2);
+            break;
+        }
+        if (c == '\b' && n > 0) {
+            write(fd, "\b \b", 3);
+            n--;
+            continue;
+        }
+        if ((unsigned char)c == 0x7F && n > 0) {
+            write(fd, "\b \b", 3);
+            n--;
+            continue;
+        }
+        if ((unsigned char)c < 0x20 && c != '\t') continue;
+
+        buf[n++] = c;
+    }
+    buf[n] = '\0';
+    return n;
+}
+
+/* ================================================================
+ * 串口CLI主循环
+ *
+ * 流程：
+ *   1. 显示欢迎画面
+ *   2. 登录循环（Username → Password → UDS验证）
+ *   3. 命令循环（带 session timeout，10分钟无操作 logout）
+ *   4. logout 后回到登录画面，程序常驻
+ * ================================================================ */
+
 static void serial_cli_loop(int serial_fd)
 {
-    /* 分配独立的 cli_ctx（每串口一个） */
     xg_cli_context_t *ctx = malloc(sizeof(xg_cli_context_t));
-    if (!ctx) {
-        return;
-    }
+    if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
-    ctx->type     = CLI_TYPE_SERIAL;
-    ctx->fd       = serial_fd;
-    ctx->read_fd  = serial_fd;
-    ctx->mode     = CLI_MODE_USER;
+    ctx->type    = CLI_TYPE_SERIAL;
+    ctx->fd      = serial_fd;
+    ctx->read_fd = serial_fd;
+    ctx->mode    = CLI_MODE_USER;
     ctx->priv_level = 0;
-    xg_config_load();  /* 加载配置文件 */
+    xg_config_load();
     const char *hn = xg_config_get_prompt_name();
     strncpy(ctx->hostname, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->hostname) - 1);
-    strncpy(ctx->cli_user, "operator", sizeof(ctx->cli_user) - 1);
     xg_cli_set_prompt(ctx);
 
-    /* 发送欢迎信息（直接写到串口，不是 printf） */
     char welcome[256];
     int wlen = snprintf(welcome, sizeof(welcome),
         "\r\n"
@@ -225,50 +270,140 @@ static void serial_cli_loop(int serial_fd)
         "\r\n");
     write(serial_fd, welcome, wlen);
 
-    /* 物理接触 = 最高权限，无需登录，直接进入用户模式 */
-    ctx->priv_level = 15;
-    strncpy(ctx->cli_user, "root", sizeof(ctx->cli_user) - 1);
+    time_t last_activity = time(NULL);
+    char username[64];
+    char password[64];
+    int len;
 
-    char ok_msg[128];
-    int oklen = snprintf(ok_msg, sizeof(ok_msg),
-        "%% Logged in as: root (privilege 15)\r\n"
-        "%% Serial console has full privilege.\r\n"
-        "%% Type 'help' for commands, 'exit' to quit.\r\n\r\n");
-    write(serial_fd, ok_msg, oklen);
-
-    /* 命令循环（统一策略，与 Telnet CLI 相同） */
+    /* ========================================
+     * 登录循环：失败后重新显示 Username:
+     * ======================================== */
     while (g_running) {
-        const char *prompt = xg_cli_get_prompt(ctx);
-        write(serial_fd, "\r\n", 2);
-        write(serial_fd, prompt, strlen(prompt));
+        write(serial_fd, "Username: ", 10);
+        memset(username, 0, sizeof(username));
+        len = read_serial_line(serial_fd, username, sizeof(username));
+        if (len < 0) goto cleanup;
 
-        /* 读取一行 */
+        write(serial_fd, "Password: ", 10);
+        memset(password, 0, sizeof(password));
+        len = read_serial_line_noecho(serial_fd, password, sizeof(password));
+        if (len < 0) goto cleanup;
+
+        /* UDS 验证（和 Telnet 完全相同） */
+        int ulen = strlen(username);
+        int plen = strlen(password);
+        char data[256];
+        memcpy(data, username, ulen);
+        data[ulen] = '\0';
+        memcpy(data + ulen + 1, password, plen);
+        data[ulen + 1 + plen] = '\0';
+
+        char rsp[128] = {0};
+        uint32_t rlen = sizeof(rsp);
+        int r = call_core(XG_CMD_USER_LOGIN, data, ulen + 1 + plen + 1, rsp, rlen);
+
+        if (r == XG_OK && strncmp(rsp, "LOGIN_OK:", 9) == 0) {
+            char *p = rsp + 9;
+            ctx->priv_level = atoi(p);
+            p = strchr(p, ':');
+            if (p) {
+                p++;
+                strncpy(ctx->cli_user, p, sizeof(ctx->cli_user) - 1);
+            }
+            char ok[128];
+            int oklen = snprintf(ok, sizeof(ok),
+                "\r\n%% Login successful. Privilege level: %d\r\n\r\n", ctx->priv_level);
+            write(serial_fd, ok, oklen);
+            last_activity = time(NULL);
+            break;  /* 登录成功，进入命令循环 */
+        } else {
+            write(serial_fd, "\r\n%% Access denied.\r\n\r\n", 23);
+        }
+    }
+
+    /* ========================================
+     * 命令循环（带 session timeout）
+     * ======================================== */
+    while (g_running) {
+        /* 10 分钟无操作 → logout，回到登录画面 */
+        if (time(NULL) - last_activity > 600) {
+            write(serial_fd, "\r\n%% Session timeout (10 min idle). Goodbye.\r\n\r\n", 47);
+            ctx->mode = CLI_MODE_USER;
+            ctx->priv_level = 0;
+            ctx->cli_user[0] = '\0';
+            xg_cli_set_prompt(ctx);
+            /* 回到登录画面 */
+            goto login_again;
+        }
+
+        write(serial_fd, "\r\n", 2);
+        write(serial_fd, xg_cli_get_prompt(ctx), strlen(xg_cli_get_prompt(ctx)));
+
         char line[256] = {0};
         int len = read_serial_line(serial_fd, line, sizeof(line));
         if (len < 0) break;
         if (len == 0) continue;
 
+        last_activity = time(NULL);
+
         int ret = xg_cli_exec_cmd(ctx, line);
         if (ret < 0) {
-            /* USER 模式 exit = 重新显示登录提示（不退出程序，常驻串口） */
             if (ctx->mode == CLI_MODE_USER) {
-                ctx->mode = CLI_MODE_USER;
                 ctx->priv_level = 0;
                 ctx->cli_user[0] = '\0';
-                write(serial_fd, "\r\n%% Logged out.\r\n", 18);
+                write(serial_fd, "\r\n%% Logged out.\r\n\r\n", 22);
+            login_again:
+                /* 回到登录画面，重新显示欢迎信息 */
+                write(serial_fd, welcome, wlen);
+                while (g_running) {
+                    write(serial_fd, "Username: ", 10);
+                    memset(username, 0, sizeof(username));
+                    len = read_serial_line(serial_fd, username, sizeof(username));
+                    if (len < 0) { ret = -1; break; }
+
+                    write(serial_fd, "Password: ", 10);
+                    memset(password, 0, sizeof(password));
+                    len = read_serial_line_noecho(serial_fd, password, sizeof(password));
+                    if (len < 0) { ret = -1; break; }
+
+                    int ulen2 = strlen(username);
+                    int plen2 = strlen(password);
+                    char data2[256];
+                    memcpy(data2, username, ulen2);
+                    data2[ulen2] = '\0';
+                    memcpy(data2 + ulen2 + 1, password, plen2);
+                    data2[ulen2 + 1 + plen2] = '\0';
+
+                    char rsp2[128] = {0};
+                    uint32_t rlen2 = sizeof(rsp2);
+                    int r2 = call_core(XG_CMD_USER_LOGIN, data2, ulen2 + 1 + plen2 + 1, rsp2, rlen2);
+
+                    if (r2 == XG_OK && strncmp(rsp2, "LOGIN_OK:", 9) == 0) {
+                        char *p2 = rsp2 + 9;
+                        ctx->priv_level = atoi(p2);
+                        p2 = strchr(p2, ':');
+                        if (p2) {
+                            p2++;
+                            strncpy(ctx->cli_user, p2, sizeof(ctx->cli_user) - 1);
+                        }
+                        write(serial_fd, "\r\n%% Login successful. Privilege level: ", 44);
+                        char tmp[16];
+                        snprintf(tmp, sizeof(tmp), "%d\r\n\r\n", ctx->priv_level);
+                        write(serial_fd, tmp, strlen(tmp));
+                        last_activity = time(NULL);
+                        break;
+                    } else {
+                        write(serial_fd, "\r\n%% Access denied.\r\n\r\n", 23);
+                    }
+                }
+                if (ret < 0) break;
                 continue;
             }
             break;
         }
-
-        /* 命令已打印新 prompt（模式切换或 help 等），跳过 */
-        if (ret == XG_MODE_CHANGED || ret == XG_NO_PROMPT) continue;
-
-        /* 其他命令：打印 "\r\n" + 下一行新 prompt */
-        write(serial_fd, "\r\n", 2);
-        write(serial_fd, xg_cli_get_prompt(ctx), strlen(xg_cli_get_prompt(ctx)));
     }
 
+cleanup:
     write(serial_fd, "\r\nGoodbye!\r\n", 13);
     xg_cli_deinit(ctx);
     free(ctx);

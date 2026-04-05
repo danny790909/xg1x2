@@ -137,4 +137,13 @@ void telnet_negotiate_start(int fd);
  */
 int telnet_read_line(int fd, char *buf, int max_len, int echo_on);
 
+/**
+ * @brief 从 fd 读取一行（无回显，用于密码）
+ * @param fd       文件描述符
+ * @param buf      接收缓冲区
+ * @param max_len  缓冲区最大长度
+ * @return 读取的字节数，<=0 表示失败
+ */
+int cli_read_line_noecho(int fd, char *buf, int max_len);
+
 #endif /* _XG1X2_CLI_H_ */

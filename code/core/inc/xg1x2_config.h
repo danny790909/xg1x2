@@ -157,11 +157,6 @@ int xg_config_set_snmp_trap(int idx, const char *addr, int port);
 int xg_config_set_syslog(int idx, const char *addr, int port);
 
 /**
- * @brief 设置NTP服务器
- */
-int xg_config_set_ntp(const char *server);
-
-/**
  * @brief 设置时区
  */
 int xg_config_set_timezone(const char *timezone);

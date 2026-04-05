@@ -1,0 +1,36 @@
+#!/bin/sh
+#
+# Start chrony
+
+[ -r /etc/default/chrony ] && . /etc/default/chrony
+
+case "$1" in
+  start)
+	printf "Starting chrony: "
+	# 如果配置文件不存在，自动创建
+	if [ ! -f /etc/chrony.conf ]; then
+		echo "[S49] Creating /etc/chrony.conf..."
+		mkdir -p /etc/chrony
+		cat > /etc/chrony.conf << 'CHRONYCONF'
+server pool.ntp.org iburst
+driftfile /var/lib/chrony/chrony.drift
+makestep 1 3
+CHRONYCONF
+	fi
+	chronyd $CHRONY_ARGS && echo "OK" || echo "FAIL"
+	;;
+  stop)
+	printf "Stopping chrony: "
+	killall chronyd && echo "OK" || echo "FAIL"
+	;;
+  restart|reload)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?
