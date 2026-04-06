@@ -60,6 +60,11 @@ int xg_biz_restore(void);
 int xg_biz_get_log(char *log_buf, int max_len, int page);
 
 /**
+ * @brief 获取系统日志（display syslog）
+ */
+int xg_biz_get_syslog(char *log_buf, int max_len, int page);
+
+/**
  * @brief NTP 同步
  */
 int xg_biz_ntp_sync(void);

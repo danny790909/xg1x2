@@ -11,11 +11,15 @@
 #include <stdarg.h>
 #include <time.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <syslog.h>
 #include <sys/stat.h>
 
 #include "xg1x2_log.h"
+#include "../../core/inc/xg1x2_config.h"
 
 /* 简单的错误码定义，避免与common.h冲突 */
 #define LOG_OK          0
@@ -28,14 +32,17 @@
 
 /* 全局配置 */
 static struct {
-    char syslog_addr[MAX_SYSLOG_TARGETS][64];
-    int  syslog_port[MAX_SYSLOG_TARGETS];
+    char syslog_addr[MAX_SYSLOG_TARGETS][64];  /* "IP:PORT" 格式（用于写文件）*/
+    char syslog_ip[MAX_SYSLOG_TARGETS][32];   /* 纯 IP 地址（用于 UDP 发送）*/
+    int  syslog_port[MAX_SYSLOG_TARGETS];     /* 端口 */
+    int  syslog_sock[MAX_SYSLOG_TARGETS];      /* UDP socket 句柄，-1=无效 */
     int  syslog_count;
     int  enabled;
     pthread_mutex_t mutex;
 } g_log_config = {
     .enabled = 1,
     .syslog_count = 0,
+    .syslog_sock = { -1, -1, -1, -1, -1, -1 },
 };
 
 /* 日志级别字符串 */
@@ -146,15 +153,20 @@ static void write_log_file(const char *timestamp, int level, int source, const c
 }
 
 /**
- * @brief 发送日志到syslog服务器
+ * @brief 直接通过 UDP 发送日志到 syslog 服务器（不走系统 syslog）
  */
 static void send_syslog(int level, int source, const char *msg)
 {
-    if (!g_log_config.enabled || g_log_config.syslog_count == 0) {
+
+    printf("[Log] send_syslog count=%d，level=%d \n", g_log_config.syslog_count, level);
+    if (g_log_config.syslog_count == 0) {
         return;
     }
 
-    /* 通过系统syslog发送 */
+    /* 构造 RFC 3164 格式消息
+     * 格式: <priority>timestamp hostname app[pid]: [source] msg
+     * priority = facility * 8 + level, facility=LOCAL0=16
+     */
     int syslog_level;
     switch (level) {
         case LOG_EMERG:   syslog_level = LOG_EMERG; break;
@@ -167,13 +179,50 @@ static void send_syslog(int level, int source, const char *msg)
         default:          syslog_level = LOG_DEBUG; break;
     }
 
-    /* 设置facility为LOCAL0-7 */
-    setlogmask(LOG_UPTO(LOG_DEBUG));
-    openlog("XG1X2", LOG_PID, LOG_LOCAL0);
+    int priority = (16 * 8) + syslog_level; /* LOCAL0 + level */
 
-    syslog(syslog_level, "[%s] %s", source_str[(source % 6)], msg);
+    char timestamp[32];
+    time_t now = time(NULL);
+    struct tm *tm_info = localtime(&now);
+    strftime(timestamp, sizeof(timestamp), "%b %e %H:%M:%S", tm_info);
 
-    closelog();
+    char syslog_msg[1400];
+    int len = snprintf(syslog_msg, sizeof(syslog_msg),
+                       "<%d>%s XG1X2 XG1X2[%d]: [%s] %s",
+                       priority, timestamp, getpid(),
+                       source_str[(source % 6)], msg);
+
+    /* 发送到每个已配置的服务器 */
+    for (int i = 0; i < g_log_config.syslog_count; i++) {
+        printf("[Log] syslog_sock %d: %s:%d, len=%d, sock=%d\n",
+                    i + 1, g_log_config.syslog_ip[i],
+                    g_log_config.syslog_port[i], len, g_log_config.syslog_sock[i]);
+
+        if (g_log_config.syslog_sock[i] < 0 || !g_log_config.syslog_ip[i][0]) {
+            printf("[Log] syslog_sock or syslog_ip err continue \n");
+            continue;
+        }
+
+        struct sockaddr_in dest;
+        memset(&dest, 0, sizeof(dest));
+        dest.sin_family = AF_INET;
+        dest.sin_port = htons(g_log_config.syslog_port[i]);
+
+        if (inet_pton(AF_INET, g_log_config.syslog_ip[i], &dest.sin_addr) != 1) {
+            printf("[Log] inet_pton continue \n");
+            continue;
+        }
+    
+        
+        ssize_t ret = sendto(g_log_config.syslog_sock[i], syslog_msg, len, 0,
+                (struct sockaddr *)&dest, sizeof(dest));
+        if (ret < 0) {
+            printf("[Log] sendto failed: %s\n", strerror(errno));
+        }
+        else {
+            printf("[Log] sendto ok(size=%zd)\n", ret);
+        }                
+    }
 }
 
 /**
@@ -206,6 +255,17 @@ int xg_log_init(void)
 void xg_log_stop(void)
 {
     xg_log(LOG_INFO, LOG_SRC_SYSTEM, "XG1X2 Optical Switch stopped");
+
+    /* 关闭所有 UDP socket */
+    pthread_mutex_lock(&g_log_config.mutex);
+    for (int i = 0; i < MAX_SYSLOG_TARGETS; i++) {
+        if (g_log_config.syslog_sock[i] >= 0) {
+            close(g_log_config.syslog_sock[i]);
+            g_log_config.syslog_sock[i] = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_log_config.mutex);
+
     pthread_mutex_destroy(&g_log_config.mutex);
     printf("[Log] Log module stopped\n");
 }
@@ -241,27 +301,122 @@ void xg_log(int level, int source, const char *fmt, ...)
 /**
  * @brief 配置syslog目标
  */
-int xg_log_config_syslog(int idx, const char *addr, int port)
+int xg_log_config_syslog(int idx, const char *addr_port, int port)
 {
-    if (idx < 0 || idx >= MAX_SYSLOG_TARGETS || !addr) {
+    if (idx < 0 || idx >= MAX_SYSLOG_TARGETS) {
         return LOG_ERR_INVALID_PARAM;
     }
 
     pthread_mutex_lock(&g_log_config.mutex);
 
-    snprintf(g_log_config.syslog_addr[idx], sizeof(g_log_config.syslog_addr[idx]),
-             "%s", addr);
-    g_log_config.syslog_port[idx] = port;
+    /* 关闭旧的 socket */
+    if (g_log_config.syslog_sock[idx] >= 0) {
+        close(g_log_config.syslog_sock[idx]);
+        g_log_config.syslog_sock[idx] = -1;
+        g_log_config.syslog_ip[idx][0] = '\0';
+    }
 
-    if (idx >= g_log_config.syslog_count) {
-        g_log_config.syslog_count = idx + 1;
+    if (addr_port && addr_port[0]) {
+        /* 保存 "IP:PORT" 格式 */
+        snprintf(g_log_config.syslog_addr[idx], sizeof(g_log_config.syslog_addr[idx]),
+                 "%s", addr_port);
+
+        /* 解析出纯 IP（addr_port 可能已带端口，如 "192.168.1.93:516"）*/
+        char ip_str[32] = {0};
+        snprintf(ip_str, sizeof(ip_str), "%s", addr_port);
+        char *colon = strchr(ip_str, ':');
+        if (colon) *colon = '\0';
+        snprintf(g_log_config.syslog_ip[idx], sizeof(g_log_config.syslog_ip[idx]), "%s", ip_str);
+        g_log_config.syslog_port[idx] = port;
+
+        /* 创建新的 UDP socket */
+        int sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock >= 0) {
+            g_log_config.syslog_sock[idx] = sock;
+        }
+
+        if (idx >= g_log_config.syslog_count) {
+            g_log_config.syslog_count = idx + 1;
+        }
+    } else {
+        /* 清空配置 */
+        g_log_config.syslog_addr[idx][0] = '\0';
+        g_log_config.syslog_ip[idx][0] = '\0';
+        g_log_config.syslog_port[idx] = 0;
+
+        /* 重新计算 syslog_count（最高有效索引+1）*/
+        int max_valid = -1;
+        for (int i = MAX_SYSLOG_TARGETS - 1; i >= 0; i--) {
+            if (g_log_config.syslog_ip[i][0]) {
+                max_valid = i;
+                break;
+            }
+        }
+        g_log_config.syslog_count = (max_valid >= 0) ? (max_valid + 1) : 0;
     }
 
     pthread_mutex_unlock(&g_log_config.mutex);
 
-    xg_log(LOG_INFO, LOG_SRC_CONFIG, "Syslog target %d: %s:%d", idx + 1, addr, port);
+    if (addr_port && addr_port[0]) {
+        /* msg 用纯 IP，不要用 addr_port（addr_port 可能已带端口，会重复）*/
+        xg_log(LOG_INFO, LOG_SRC_CONFIG, "Syslog target %d: %s:%d", idx + 1,
+                g_log_config.syslog_ip[idx], port);
+    } else {
+        xg_log(LOG_INFO, LOG_SRC_CONFIG, "Syslog target %d cleared", idx + 1);
+    }
 
     return LOG_OK;
+}
+
+/**
+ * @brief 从 g_config 重新加载所有 syslog 服务器到 g_log_config
+ * core 启动时，在 xg_config_load() 之后调用
+ */
+void xg_log_reload_syslog(void)
+{
+    pthread_mutex_lock(&g_log_config.mutex);
+    g_log_config.syslog_count = 0;
+
+    for (int i = 0; i < MAX_SYSLOG_TARGETS; i++) {
+        if (g_config.syslog_addr[i][0]) {
+            /* 保存 "IP:PORT" 格式 */
+            snprintf(g_log_config.syslog_addr[i],
+                     sizeof(g_log_config.syslog_addr[i]),
+                     "%s", g_config.syslog_addr[i]);
+
+            /* 解析出纯 IP 和端口 */
+            char ip_str[32] = {0};
+            snprintf(ip_str, sizeof(ip_str), "%s", g_config.syslog_addr[i]);
+            char *colon = strchr(ip_str, ':');
+            if (colon) {
+                *colon = '\0';
+                int port = atoi(colon + 1);
+                if (port <= 0) port = g_config.syslog_port > 0 ? g_config.syslog_port : 514;
+                g_log_config.syslog_port[i] = port;
+            } else {
+                g_log_config.syslog_port[i] = g_config.syslog_port > 0 ? g_config.syslog_port : 514;
+            }
+            snprintf(g_log_config.syslog_ip[i], sizeof(g_log_config.syslog_ip[i]), "%s", ip_str);
+
+            /* 创建 UDP socket */
+            if (g_log_config.syslog_sock[i] >= 0) {
+                close(g_log_config.syslog_sock[i]);
+                g_log_config.syslog_sock[i] = -1;
+            }
+            g_log_config.syslog_sock[i] = socket(AF_INET, SOCK_DGRAM, 0);
+
+            g_log_config.syslog_count = i + 1;
+        }
+    }
+
+    pthread_mutex_unlock(&g_log_config.mutex);
+
+    printf("[Log] Reloaded %d syslog target(s) from config\n", g_log_config.syslog_count);
+    for (int i = 0; i < g_log_config.syslog_count; i++) {
+        printf("[Log]   Target %d: %s:%d, sock=%d\n",
+                i + 1, g_log_config.syslog_ip[i],
+                g_log_config.syslog_port[i], g_log_config.syslog_sock[i]);
+    }
 }
 
 /**
@@ -271,7 +426,7 @@ int xg_log_config_syslog(int idx, const char *addr, int port)
  * @param lines 要显示的行数（从最新开始）
  * @param page 页码（1-based，1=最新页，每页10行）
  */
-int xg_log_get(char *buf, int max_len, int page)
+int xg_log_get(const char *filepath, char *buf, int max_len, int page)
 {
     FILE *fp;
     char line[512];
@@ -286,7 +441,7 @@ int xg_log_get(char *buf, int max_len, int page)
     buf[0] = '\0';
 
     /* 读取所有日志行到内存 */
-    fp = fopen(LOG_FILE_PATH, "r");
+    fp = fopen(filepath, "r");
     if (!fp) {
         strncpy(buf, "No log available.\r\n", max_len - 1);
         buf[max_len - 1] = '\0';

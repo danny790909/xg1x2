@@ -29,7 +29,7 @@
 #define LOG_SRC_ALARM   4
 #define LOG_SRC_CLI     5
 
-#define MAX_SYSLOG_TARGETS 3
+#define MAX_SYSLOG_TARGETS 6
 
 /**
  * @brief 初始化日志模块
@@ -52,12 +52,19 @@ void xg_log(int level, int source, const char *fmt, ...);
 int xg_log_config_syslog(int idx, const char *addr, int port);
 
 /**
+ * @brief 从 g_config 重新加载所有 syslog 服务器到 g_log_config
+ * 在 xg_config_load() 之后调用，确保 core 启动时远程转发生效
+ */
+void xg_log_reload_syslog(void);
+
+/**
  * @brief 获取日志
+ * @param filepath 日志文件路径
  * @param buf 输出缓冲区
  * @param max_len 缓冲区最大长度
  * @param page 页码（1-based，1=最新页，每页10行）
  */
-int xg_log_get(char *buf, int max_len, int page);
+int xg_log_get(const char *filepath, char *buf, int max_len, int page);
 
 /**
  * @brief 清除日志

@@ -139,6 +139,7 @@
 #define XG_CMD_PING           3004
 #define XG_CMD_TRACEROUTE     3005
 #define XG_CMD_LOG_GET        4001
+#define XG_CMD_XGLOG_GET      4002
 #define XG_CMD_FW_TRANSFER    9001
 #define XG_CMD_FW_APPLY       9002
 #define XG_CMD_FW_VERIFY      9003
@@ -192,7 +193,7 @@ typedef struct {
     char        snmp_community[64];
     char        snmp_trap_addr[3][64];
     int         snmp_trap_port;
-    char        syslog_addr[3][64];
+    char        syslog_addr[6][64];
     int         syslog_port;
     char        timezone[32];
     char        serial_dev[64];   /* 串口CLI设备路径，默认/dev/ttyAS0 */

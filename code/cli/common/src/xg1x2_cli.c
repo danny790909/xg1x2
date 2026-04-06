@@ -717,6 +717,28 @@ static void cli_cmd_log(xg_cli_context_t *ctx, int page)
     cli_printf(ctx, "=== End ===\r\n\r\n");
 }
 
+static void cli_cmd_syslog(xg_cli_context_t *ctx, int page)
+{
+    if (page < 1) page = 1;
+    if (page > 120) page = 120;
+
+    uint8_t param[4] = {
+        (page >> 24) & 0xFF, (page >> 16) & 0xFF,
+        (page >> 8) & 0xFF, page & 0xFF
+    };
+
+    char buf[8192] = {0};
+    int ret = call_core(XG_CMD_XGLOG_GET, param, 4, buf, sizeof(buf));
+
+    cli_printf(ctx, "\r\n=== Syslog Page %d ===\r\n", page);
+    if (ret == XG_OK && buf[0]) {
+        cli_printf(ctx, "%s", buf);
+    } else {
+        cli_printf(ctx, "No syslog available.\r\n");
+    }
+    cli_printf(ctx, "=== End ===\r\n\r\n");
+}
+
 /* ============================================
  * 网络工具命令（调用系统命令实现）
  * ============================================ */
@@ -1173,7 +1195,8 @@ static void cli_show_help(xg_cli_context_t *ctx)
         cli_printf(ctx, "  display interface mgmt 0          Show MGMT0 details\r\n");
         cli_printf(ctx, "  display system resources           Show CPU/Memory\r\n");
         cli_printf(ctx, "  display optical-switch status      Show optical switch\r\n");
-        cli_printf(ctx, "  display logging [page]            Show logs (1=latest, max 120)\r\n");
+        cli_printf(ctx, "  display clilog [page]             Show CLI operation log (1=latest, max 120)\r\n");
+        cli_printf(ctx, "  display syslog [page]             Show system log (1=latest, max 120)\r\n");
         cli_printf(ctx, "  display ntp                       Show NTP status\r\n");
         cli_printf(ctx, "  display vlan                      Show VLAN configuration\r\n");
         cli_printf(ctx, "  show users                        Show local user accounts\r\n");
@@ -1206,7 +1229,7 @@ static void cli_show_help(xg_cli_context_t *ctx)
         cli_printf(ctx, "  service telnet                     Enable Telnet\r\n");
         cli_printf(ctx, "  no service telnet                 Disable Telnet\r\n");
         cli_printf(ctx, "\r\n  === Syslog ===\r\n");
-        cli_printf(ctx, "  syslog host <ip> [port] [index]   Set syslog server (index 1-3)\r\n");
+        cli_printf(ctx, "  syslog host <ip> [port] [index]   Set syslog server (index 1-6)\r\n");
         cli_printf(ctx, "  no syslog                          Clear all syslog servers\r\n");
         cli_printf(ctx, "\r\n  === SNMP ===\r\n");
         cli_printf(ctx, "  snmp-agent community <name>        Set SNMP community\r\n");
@@ -1429,10 +1452,14 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                 cli_printf(ctx, "\r\nInterface     IP Address      Status    Protocol\r\n");
                 cli_printf(ctx, "MGMT0         %-14s up        up\r\n\r\n",
                            ip_buf[0] ? ip_buf : "192.168.5.88");
-            } else if (strcmp(words[1], "logging") == 0 || strcmp(words[1], "syslog") == 0) {
+            } else if (strcmp(words[1], "clilog") == 0) {
                 int page = 1;
                 if (wc >= 3 && atoi(words[2]) > 0) page = atoi(words[2]);
                 cli_cmd_log(ctx, page);
+            } else if (strcmp(words[1], "syslog") == 0) {
+                int page = 1;
+                if (wc >= 3 && atoi(words[2]) > 0) page = atoi(words[2]);
+                cli_cmd_syslog(ctx, page);
             } else if (strcmp(words[1], "ntp") == 0) {
                 /* 从 core 获取 NTP 状态（privilege 模式下可用） */
                 char buf[256] = {0};
@@ -1695,8 +1722,8 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                                 }
                             }
                         }
-                        /* Syslog servers (syslog_1/2/3 format: "addr:port") */
-                        for (int si = 1; si <= 3; si++) {
+                        /* Syslog servers (syslog_1/2/3/4/5/6 format: "addr:port") */
+                        for (int si = 1; si <= 6; si++) {
                             char field[16];
                             snprintf(field, sizeof(field), "\"syslog_%d\"", si);
                             char *p = strstr(content, field);
@@ -2039,10 +2066,14 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                            ip_buf[0] ? ip_buf : "192.168.5.88");
             } else if (strcmp(words[1], "optical-switch") == 0) {
                 cli_cmd_optical_switch(ctx);
-            } else if (strcmp(words[1], "logging") == 0 || strcmp(words[1], "syslog") == 0) {
+            } else if (strcmp(words[1], "clilog") == 0) {
                 int page = 1;
                 if (wc >= 3 && atoi(words[2]) > 0) page = atoi(words[2]);
                 cli_cmd_log(ctx, page);
+            } else if (strcmp(words[1], "syslog") == 0) {
+                int page = 1;
+                if (wc >= 3 && atoi(words[2]) > 0) page = atoi(words[2]);
+                cli_cmd_syslog(ctx, page);
             } else if (strcmp(words[1], "users") == 0) {
                 /* 显示本地用户列表 */
                 xg_user_t users[XG_MAX_USERS];

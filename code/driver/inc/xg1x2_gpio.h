@@ -104,6 +104,7 @@ int xg_gpio_switch_set(int port);
 
 /* 呼吸灯线程控制（0=停止，1=启动） */
 int xg_gpio_breathing_light(int enable);
+int xg_gpio_power_led_set(int status);
 
 /* 直接控制 LED（用于手动测试，0=灭，1=亮） */
 int xg_gpio_led_set(int led_id, int value);

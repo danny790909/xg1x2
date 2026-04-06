@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <time.h>
+#include <math.h>
 #include <arpa/inet.h>
 
 #include "../inc/xg1x2_core.h"
@@ -65,6 +66,45 @@ static void signal_handler(int signo)
 {
     printf("\n[Core] Received signal %d, shutting down...\n", signo);
     g_running = 0;
+}
+
+/* ================================================================
+ * Recovery 模式检测
+ * 读取 U-Boot env reset_mode，如果为 "1"：
+ *   1. 创建 /tmp/.recovery_mode 标记文件
+ *   2. 将 reset_mode 设回 "0"
+ * serial CLI 会检查此标记文件，跳过登录直接进入特权模式
+ * ================================================================ */
+
+static void check_recovery_mode(void)
+{
+    char buf[32] = {0};
+
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "fw_printenv -n reset_mode 2>/dev/null");
+
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return;
+
+    if (fgets(buf, sizeof(buf), fp) != NULL) {
+        int len = strlen(buf);
+        while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) {
+            buf[--len] = '\0';
+        }
+
+        if (strcmp(buf, "1") == 0) {
+            FILE *rf = fopen("/tmp/.recovery_mode", "w");
+            if (rf) {
+                fprintf(rf, "recovery\n");
+                fclose(rf);
+                printf("[Core] Recovery mode detected. Creating /tmp/.recovery_mode\n");
+            }
+            snprintf(cmd, sizeof(cmd), "fw_setenv reset_mode 0");
+            system(cmd);
+            printf("[Core] reset_mode reset to 0\n");
+        }
+    }
+    pclose(fp);
 }
 
 /**
@@ -506,6 +546,27 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
             break;
         }
 
+        case XG_CMD_XGLOG_GET: {
+            int page = 1;
+            if (in_len >= 4) {
+                page = ((int)((const uint8_t*)in_data)[0] << 24) |
+                       ((int)((const uint8_t*)in_data)[1] << 16) |
+                       ((int)((const uint8_t*)in_data)[2] << 8) |
+                       ((int)((const uint8_t*)in_data)[3]);
+            }
+            if (page < 1) page = 1;
+            if (page > 120) page = 120;
+
+            printf("[Core] SYSLOG_GET: page=%d\n", page);
+            ret = xg_biz_get_syslog(out_data, out_len ? *out_len : 8192, page);
+            if (ret == XG_OK && out_len) {
+                *out_len = strlen(out_data) + 1;
+                return XG_OK;
+            }
+            snprintf(tmp, sizeof(tmp), "No syslog available");
+            break;
+        }
+
         case XG_CMD_PASSWORD_CHECK: {
             /* 密码验证请求: data=明文密码字符串 */
             if (in_data && in_len > 0) {
@@ -686,13 +747,23 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
                 char *colon = strchr(addr_port, ':');
                 int port = 514;
                 if (colon) { *colon = '\0'; port = atoi(colon+1); }
-                if (idx < 0 || idx >= 3) return XG_ERR;
+                if (idx < 0 || idx >= 6) return XG_ERR;
                 pthread_mutex_lock(&g_config_mutex);
                 if (addr_port[0]) {
                     snprintf(g_config.syslog_addr[idx], sizeof(g_config.syslog_addr[idx]),
                              "%s:%d", addr_port, port);
-                } else { g_config.syslog_addr[idx][0] = '\0'; }
+                } else {
+                    g_config.syslog_addr[idx][0] = '\0';
+                }
                 pthread_mutex_unlock(&g_config_mutex);
+                /* 同步更新日志模块的 socket（设置或关闭） */
+                if (addr_port[0]) {
+                    char full_addr[64];
+                    snprintf(full_addr, sizeof(full_addr), "%s:%d", addr_port, port);
+                    xg_log_config_syslog(idx, full_addr, port);
+                } else {
+                    xg_log_config_syslog(idx, "", 0);
+                }
                 return XG_OK;
             }
             /* GET: 返回 addr:port|addr:port|addr:port */
@@ -700,13 +771,13 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
             char *p = buf;
             int left = sizeof(buf);
             pthread_mutex_lock(&g_config_mutex);
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 6; i++) {
                 if (g_config.syslog_addr[i][0]) {
                     int n = snprintf(p, left, "%s", g_config.syslog_addr[i]);
                     if (n < 0 || n >= left) break;
                     p += n; left -= n;
                 }
-                if (i < 2 && left > 0) { *p++ = '|'; left--; }
+                if (i < 5 && left > 0) { *p++ = '|'; left--; }
             }
             pthread_mutex_unlock(&g_config_mutex);
             if (out_data && out_len && *out_len > 0) {
@@ -951,6 +1022,12 @@ int main(int argc, char *argv[])
     if (ret != XG_OK) {
         fprintf(stderr, "[Core] Config load failed: %d\n", ret);
     }
+
+    /* 将 config.json 中已保存的 syslog 服务器注册到日志模块，使远程转发生效 */
+    xg_log_reload_syslog();
+
+    /* Recovery 模式检测 */
+    check_recovery_mode();
 
 //    /* 从配置文件恢复光路状态（掉电前保存的值）*/
 //   if (g_switch_status.current_port == 1 || g_switch_status.current_port == 2) {

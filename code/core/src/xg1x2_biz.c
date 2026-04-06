@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
 #include <sys/sysinfo.h>
 #include <sys/reboot.h>
 #include <linux/reboot.h>
@@ -313,7 +314,16 @@ int xg_biz_get_log(char *log_buf, int max_len, int page)
         return XG_ERR_INVALID_PARAM;
     }
     if (page > 120) page = 120;
-    return xg_log_get(log_buf, max_len, page);
+    return xg_log_get(XG1X2_LOG_CLI_FILE, log_buf, max_len, page);
+}
+
+int xg_biz_get_syslog(char *log_buf, int max_len, int page)
+{
+    if (!log_buf || max_len <= 0 || page < 1) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    if (page > 120) page = 120;
+    return xg_log_get("/mnt/UDISK/xg1x2/log/xg1x2.log", log_buf, max_len, page);
 }
 
 /**
