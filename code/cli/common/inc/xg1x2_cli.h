@@ -23,6 +23,7 @@ typedef struct {
     int         type;
     int         fd;         /* 写输出用的 fd */
     int         read_fd;    /* 读输入用的 fd（SSH时与fd不同） */
+    char        prompt_name[64];    // 提示词前缀（xg_config_get_prompt_name 读取）
     char        prompt[128];
     int         mode;
     int         priv_level;

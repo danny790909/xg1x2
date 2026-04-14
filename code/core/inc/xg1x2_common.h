@@ -82,11 +82,15 @@
 /* 日志目录 - 真实产品使用 */
 #define XG1X2_LOG_DIR         XG_UDISK_ROOT "/log"
 #define XG1X2_LOG_CLI_FILE    XG1X2_LOG_DIR "/cli_ops.log"
+#define XG1X2_LOG_SYS_FILE    XG1X2_LOG_DIR "/xg1x2.log"
 
 /* 临时/升级目录 */
 #define XG1X2_UPG_DIR          XG_UDISK_ROOT "/upgrade"
 #define XG1X2_UPG_PKG_DIR     XG1X2_UPG_DIR "/pkg"
 #define XG1X2_UPG_TMP_DIR     XG1X2_UPG_DIR "/tmp"
+
+/* scripts dir */
+#define XG1X2_SCRIPTS_DIR     XG_UDISK_ROOT "/scripts"
 
 /* ============================================
  * 光开关定义（详细定义见 driver/inc/xg1x2_gpio.h）
@@ -182,6 +186,7 @@ typedef struct {
     char        netmask[16];
     char        gateway[16];
     char        hostname[64];
+    char        cli_passwd[64];   /* privilege 模式密码 */
     char        prompt_name[64];
     char        mac[18];
     char        serial[32];
@@ -196,8 +201,9 @@ typedef struct {
     char        syslog_addr[6][64];
     int         syslog_port;
     char        timezone[32];
+    char        ntp_server[64];    /* NTP 服务器地址 */
     char        serial_dev[64];   /* 串口CLI设备路径，默认/dev/ttyAS0 */
-    char        reserved[192];
+    char        reserved[128];
 } xg_device_config_t;
 
 typedef struct {

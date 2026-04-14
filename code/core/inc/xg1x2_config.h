@@ -123,6 +123,8 @@ int xg_config_set_hostname(const char *hostname);
 const char* xg_config_get_hostname(void);
 int xg_config_set_prompt_name(const char *prompt_name);
 const char* xg_config_get_prompt_name(void);
+int xg_config_set_cli_passwd(const char *passwd);
+const char* xg_config_get_cli_passwd(void);
 extern pthread_mutex_t g_config_mutex;
 extern xg_device_config_t g_config;
 
@@ -160,7 +162,10 @@ int xg_config_set_syslog(int idx, const char *addr, int port);
  * @brief 设置时区
  */
 int xg_config_set_timezone(const char *timezone);
-
+/**
+ * @brief 设置ntp_server
+ */
+int xg_config_set_ntpserver(const char *ntpserver);
 /**
  * @brief 获取串口CLI设备路径
  */

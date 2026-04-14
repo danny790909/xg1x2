@@ -390,6 +390,7 @@ int call_core(uint16_t cmd, const void *send_data, int send_len,
 
 int xg_cli_init(xg_cli_context_t *ctx, int type, int fd)
 {
+    char sys_host[64];
     if (!ctx) return XG_ERR_INVALID_PARAM;
     memset(ctx, 0, sizeof(*ctx));
     ctx->type = type;
@@ -400,9 +401,18 @@ int xg_cli_init(xg_cli_context_t *ctx, int type, int fd)
                     ? STDIN_FILENO : fd;
     ctx->mode = CLI_MODE_USER;
     ctx->priv_level = 0;
-    strncpy(ctx->hostname, "Micas", sizeof(ctx->hostname) - 1);
+    //strncpy(ctx->hostname, "Micas", sizeof(ctx->hostname) - 1);
+    
+    if (gethostname(sys_host, sizeof(sys_host) - 1) == 0) {
+        XG_STRCPY(ctx->hostname, sys_host);
+    }  
+
     strncpy(ctx->cli_user, "operator", sizeof(ctx->cli_user) - 1);
+
+    const char *hn = xg_config_get_prompt_name();
+    strncpy(ctx->prompt_name, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->prompt_name) - 1); 
     xg_cli_set_prompt(ctx);
+
     return XG_OK;
 }
 
@@ -419,16 +429,16 @@ void xg_cli_set_prompt(xg_cli_context_t *ctx)
 {
     switch (ctx->mode) {
         case CLI_MODE_USER:
-            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s> ", ctx->hostname);
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s> ", ctx->prompt_name);
             break;
         case CLI_MODE_PRIV:
-            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s# ", ctx->hostname);
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s# ", ctx->prompt_name);
             break;
         case CLI_MODE_CONFIG:
-            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s(config)# ", ctx->hostname);
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s(config)# ", ctx->prompt_name);
             break;
         case CLI_MODE_CONFIG_IF:
-            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s(config-if)# ", ctx->hostname);
+            snprintf(ctx->prompt, sizeof(ctx->prompt), "%s(config-if)# ", ctx->prompt_name);
             break;
     }
 }
@@ -448,19 +458,8 @@ int xg_cli_privilege(xg_cli_context_t *ctx, const char *password)
     /* 否则验证 privilege 密码 */
     if (!password) return XG_ERR_AUTH_FAILED;
 
-    char stored[64] = DEFAULT_PRIV_PASSWORD;
-    FILE *fp = fopen(XG1X2_PASSWD_FILE, "r");
-    if (fp) {
-        if (fgets(stored, sizeof(stored), fp)) {
-            int len = strlen(stored);
-            while (len > 0 && (stored[len-1] == '\n' || stored[len-1] == '\r')) {
-                stored[--len] = '\0';
-            }
-        }
-        fclose(fp);
-    }
-
-    if (strcmp(password, stored) == 0) {
+    const char *stored = xg_config_get_cli_passwd();
+    if (stored && strcmp(password, stored) == 0) {
         return XG_OK;
     }
     return XG_ERR_AUTH_FAILED;
@@ -928,25 +927,19 @@ static void cli_cmd_set_hostname(xg_cli_context_t *ctx, const char *hostname)
     char data[256];
     int dlen = snprintf(data, sizeof(data), "hostname%c%s", '\0', hostname);
     call_core(XG_CMD_CONFIG_SET, data, dlen + 1, NULL, 0);
-    /* 同时更新本地提示符 */
     strncpy(ctx->hostname, hostname, sizeof(ctx->hostname) - 1);
     ctx->hostname[sizeof(ctx->hostname) - 1] = '\0';
-    xg_cli_set_prompt(ctx);
     cli_printf(ctx, "\r\nHostname set to %s\r\n\r\n", hostname);
 }
 
 static void cli_cmd_set_password(xg_cli_context_t *ctx, const char *new_pwd)
 {
-    mkdir(XG1X2_CONFIG_DIR, 0755);
-    FILE *fp = fopen(XG1X2_PASSWD_FILE, "w");
-    if (fp) {
-        fprintf(fp, "%s", new_pwd && new_pwd[0] ? new_pwd : DEFAULT_PRIV_PASSWORD);
-        fclose(fp);
+    const char *pwd = (new_pwd && new_pwd[0]) ? new_pwd : DEFAULT_PRIV_PASSWORD;
+    if (xg_config_set_cli_passwd(pwd) == XG_OK) {
         cli_printf(ctx, "\r\nPassword updated\r\n\r\n");
     } else {
         cli_printf(ctx, "\r\n%% Failed to update password\r\n\r\n");
     }
-    (void)ctx;
 }
 
 /* ============================================
@@ -1209,13 +1202,14 @@ static void cli_show_help(xg_cli_context_t *ctx)
         cli_printf(ctx, "  switch to {port1|port2}            Switch optical path\r\n");
         cli_printf(ctx, "  ping <host> [count]                Ping test (default 4 packets)\r\n");
         cli_printf(ctx, "  traceroute <host>                  Trace route to host\r\n");
-        cli_printf(ctx, "  ssh <user@host>                   SSH to remote host\r\n");
-        cli_printf(ctx, "  telnet <host> [port]              Telnet to remote host (default port 23)\r\n");
+        cli_printf(ctx, "  ntp sync                           Force sync now\r\n");
+ //       cli_printf(ctx, "  ssh <user@host>                   SSH to remote host\r\n");
+ //       cli_printf(ctx, "  telnet <host> [port]              Telnet to remote host (default port 23)\r\n");
         cli_printf(ctx, "\r\n  === Config ===\r\n");
         cli_printf(ctx, "  configure terminal                 Enter config mode\r\n");
         cli_printf(ctx, "  save memory                        Save config to flash\r\n");
         cli_printf(ctx, "  reload                             Reboot system\r\n");
-        cli_printf(ctx, "  delete startup-configuration        Factory reset\r\n");
+        cli_printf(ctx, "  reset factory                      Restore factory defaults\r\n");
         cli_printf(ctx, "\r\n  === Mode ===\r\n");
         cli_printf(ctx, "  end                         Return to privilege mode\r\n");
         cli_printf(ctx, "  exit                        Exit to user mode\r\n");
@@ -1328,11 +1322,7 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             }
         } else if (strcmp(words[0], "reset") == 0 && wc >= 2 && strcmp(words[1], "password") == 0) {
             /* 隐藏命令：串口连接时可在用户模式重置特权密码为默认 */
-            mkdir(XG1X2_CONFIG_DIR, 0755);
-            FILE *fp = fopen(XG1X2_PASSWD_FILE, "w");
-            if (fp) {
-                fprintf(fp, "%s", DEFAULT_PRIV_PASSWORD);
-                fclose(fp);
+            if (xg_config_set_cli_passwd(DEFAULT_PRIV_PASSWORD) == XG_OK) {
                 cli_printf(ctx, "\r\nPassword reset to default\r\n\r\n");
             } else {
                 cli_printf(ctx, "\r\n%% Failed to reset password\r\n\r\n");
@@ -1435,6 +1425,7 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                 }
 
                 cli_printf(ctx, "\r\nInterface MGMT0\r\n");
+                cli_printf(ctx, "  Host Name:     %s\r\n", xg_config_get_hostname());
                 cli_printf(ctx, "  IP Address:       %s/%s\r\n",
                            ip_buf[0] ? ip_buf : "192.168.5.88",
                            nm_buf[0] ? nm_buf : "255.255.255.0");
@@ -1467,16 +1458,26 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                 int r = call_core(XG_CMD_NTP_GET_INFO, NULL, 0, buf, rlen);
                 cli_printf(ctx, "\r\nNTP Status:\r\n");
                 if (r == XG_OK && buf[0]) {
+
+             //   typedef struct {
+             //       char        ntp_server[64];     /* ntp server */
+             //       char        timezone[32];     /* 当前时区 */ 64开始
+             //       int         synced;          /* 是否已同步 */ 96开始
+             //       int         interval_sec;    /* Stratum（chronyc tracking） */ 100开始
+             //       int         last_offset_ms;  /* 上次时钟偏移（毫秒） */  104开始
+             //       time_t      last_sync_time;  /* 上次同步时间（UTC epoch） */ 108
+             //       xg_ntp_state_t state;        /* 当前状态 */  112开始
+             //   } xg_ntp_info_t;
+
                     const char *server = buf;
                     const char *tz = buf + 64;
-                    int enabled = *(int*)(buf + 96);
-                    int synced  = *(int*)(buf + 100);
-                    int offset  = *(int*)(buf + 108);
-                    time_t last = *(time_t*)(buf + 112);
-                    int state   = *(int*)(buf + 120);
+                    int synced  = *(int*)(buf + 96);
+                    int offset  = *(int*)(buf + 104);
+                    time_t last = *(time_t*)(buf + 108);
+                    int state   = *(int*)(buf + 112);
                     cli_printf(ctx, "  NTP Server:    %s\r\n", server);
                     cli_printf(ctx, "  Timezone:      %s\r\n", tz);
-                    cli_printf(ctx, "  Enabled:       %s\r\n", enabled ? "Yes" : "No");
+
                     cli_printf(ctx, "  Synced:        %s\r\n", synced ? "Yes" : "No");
                     const char *state_str[] = {"Idle","Syncing","OK","Failed","Disabled"};
                     cli_printf(ctx, "  State:         %s\r\n", state_str[(state >= 0 && state <= 4) ? state : 0]);
@@ -1590,8 +1591,7 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                     cli_printf(ctx, "clock timezone %s\r\n", val_buf);
                 }
                 cli_printf(ctx, "\r\n");
-            } else if (strcmp(words[1], "startup-configuration") == 0 ||
-                       strcmp(words[1], "startup-config") == 0) {
+            } else if (strcmp(words[1], "factory") == 0) {
                 /* 从持久化 JSON 文件读取并格式化输出（与 current-config 格式一致） */
                 FILE *fp = fopen(XG1X2_CONFIG_FILE, "r");
                 if (fp) {
@@ -1847,17 +1847,18 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             char _rbuf[64] = {0}; int _rlen = 64; call_core(XG_CMD_NTP_SYNC, NULL, 0, _rbuf, _rlen);
             cli_printf(ctx, "(Check status with 'display ntp' after a few seconds)\r\n\r\n");
             cli_write_log(ctx, "ntp sync");
-        } else if (strcmp(cmd, "delete") == 0 && wc >= 2 &&
-                   (strcmp(words[1], "startup-configuration") == 0 ||
-                    strcmp(words[1], "startup-config") == 0)) {
-            cli_printf(ctx, "\r\nRestoring factory defaults...\r\n\r\n");
+        } else if (strcmp(cmd, "reset") == 0 && wc >= 2 &&
+                   strcmp(words[1], "factory") == 0) {
+            cli_printf(ctx, "\r\nThis will restore all settings to factory defaults and reboot.\r\n");
+            cli_printf(ctx, "Continue? [y/N]: ");
+            char confirm[8] = {0};
+            int c_len = cli_read_line_echo(ctx->fd, confirm, sizeof(confirm) - 1);
+            if (c_len <= 0 || (confirm[0] != 'y' && confirm[0] != 'Y')) {
+                cli_printf(ctx, "\r\nAborted.\r\n\r\n");
+                return 0;
+            }
+            cli_printf(ctx, "\r\nDeleting configuration and rebooting...\r\n\r\n");
             call_core(XG_CMD_CONFIG_RESET, NULL, 0, NULL, 0);
-            cli_write_log(ctx, "delete startup-configuration");
-        } else if (strcmp(cmd, "reset") == 0 && wc >= 2 && strcmp(words[1], "factory") == 0) {
-            /* reset factory - restore factory defaults (serial privilege mode only) */
-            cli_printf(ctx, "\r\nRestoring factory defaults...\r\n\r\n");
-            call_core(XG_CMD_CONFIG_RESET, NULL, 0, NULL, 0);
-            cli_write_log(ctx, "reset factory");
         } else if (strcmp(cmd, "ping") == 0 && wc >= 2) {
             int count = 4;
             if (wc >= 3) count = atoi(words[2]);
@@ -1933,7 +1934,8 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             if (r == XG_OK) {
                 cli_printf(ctx, "  Result: %s\r\n\r\n", rsp);
             } else {
-                cli_printf(ctx, "  %% Verify failed\r\n\r\n");
+                //cli_printf(ctx, "  %% Verify failed(%d)\r\n\r\n", r);
+                cli_printf(ctx, "  %% Verify failed: %s\r\n\r\n", rsp);
             }
             cli_write_log(ctx, "firmware verify *");
         } else if (strcmp(cmd, "firmware") == 0 && wc >= 2 &&
@@ -1955,7 +1957,8 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                 /* 提示用户输入 Y/N 重启 */
                 /* reboot 命令已在 reload 处理 */
             } else {
-                cli_printf(ctx, "  %% Apply failed\r\n\r\n");
+                //cli_printf(ctx, "  %% Apply failed\r\n\r\n");
+                cli_printf(ctx, "  Apply failed: %s\r\n\r\n", rsp);
             }
             cli_write_log(ctx, "firmware apply *");
         } else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0) {
@@ -1993,7 +1996,7 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
             if (wc < 6 || strcmp(words[2], "privilege") != 0 ||
                 strcmp(words[4], "secret") != 0) {
                 cli_printf(ctx, "\r\n%% Usage: username <name> privilege <0-15> secret <password>\r\n");
-                cli_printf(ctx, "       (Use 'configure terminal' first)\r\n\r\n");
+                cli_printf(ctx, "       (cmd format error)\r\n\r\n");
             } else {
                 const char *uname = words[1];
                 int priv = atoi(words[3]);
@@ -2049,6 +2052,7 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                     fclose(fp);
                 }
                 cli_printf(ctx, "\r\nInterface MGMT0\r\n");
+                cli_printf(ctx, "  Host Name:     %s\r\n", xg_config_get_hostname());
                 cli_printf(ctx, "  IP Address:       %s/%s\r\n",
                            ip_buf[0] ? ip_buf : "192.168.5.88",
                            nm_buf[0] ? nm_buf : "255.255.255.0");
@@ -2095,17 +2099,25 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
                 cli_printf(ctx, "\r\nNTP Status:\r\n");
                 if (r == XG_OK && buf[0]) {
                     /* 解析 xg_ntp_info_t 结构 */
+                    //   typedef struct {
+                    //       char        ntp_server[64];     /* ntp server */
+                    //       char        timezone[32];     /* 当前时区 */ 64开始
+                    //       int         synced;          /* 是否已同步 */ 96开始
+                    //       int         interval_sec;    /* Stratum（chronyc tracking） */ 100开始
+                    //       int         last_offset_ms;  /* 上次时钟偏移（毫秒） */  104开始
+                    //       time_t      last_sync_time;  /* 上次同步时间（UTC epoch） */ 108
+                    //       xg_ntp_state_t state;        /* 当前状态 */  112开始
+                    //   } xg_ntp_info_t;
+
                     const char *server = buf;
                     const char *tz = buf + 64;
-                    int enabled = *(int*)(buf + 96);
-                    int synced  = *(int*)(buf + 100);
-                    int interval = *(int*)(buf + 104);
-                    int offset  = *(int*)(buf + 108);
-                    time_t last = *(time_t*)(buf + 112);
-                    int state   = *(int*)(buf + 124);
+                    int synced  = *(int*)(buf + 96);
+                    int interval = *(int*)(buf + 100);
+                    int offset  = *(int*)(buf + 104);
+                    time_t last = *(time_t*)(buf + 108);
+                    int state   = *(int*)(buf + 112);
                     cli_printf(ctx, "  NTP Server:    %s\r\n", server);
                     cli_printf(ctx, "  Timezone:      %s\r\n", tz);
-                    cli_printf(ctx, "  Enabled:       %s\r\n", enabled ? "Yes" : "No");
                     cli_printf(ctx, "  Synced:        %s\r\n", synced ? "Yes" : "No");
                     const char *state_str[] = {"Idle","Syncing","OK","Failed","Disabled"};
                     cli_printf(ctx, "  State:         %s\r\n", state_str[(state >= 0 && state <= 4) ? state : 0]);
@@ -2434,6 +2446,14 @@ int xg_cli_exec_cmd(xg_cli_context_t *ctx, const char *cmd_input)
         } else if (strcmp(cmd, "description") == 0 && wc >= 2) {
             cli_printf(ctx, "\r\nDescription set\r\n\r\n");
             cli_write_log(ctx, "description *");
+        } else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "?") == 0) {
+            cli_printf(ctx, "\r\n  ip address <A.B.C.D> <M.M.M.M>  Set IP address and netmask\r\n");
+            cli_printf(ctx, "  no shutdown                       Enable interface (default)\r\n");
+            cli_printf(ctx, "  shutdown                          Disable interface\r\n");
+            cli_printf(ctx, "  description <text>                Set interface description\r\n");
+            cli_printf(ctx, "  exit, end                        Return to config mode\r\n\r\n");
+        } else {
+            cli_printf(ctx, "\r\n%% Unknown command: %s\r\n\r\n", words[0]);
         }
     }
 

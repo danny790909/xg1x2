@@ -222,7 +222,7 @@ static int serial_cli_loop(int serial_fd)
     ctx->priv_level = 0;
     xg_config_load();
     const char *hn = xg_config_get_prompt_name();
-    strncpy(ctx->hostname, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->hostname) - 1);
+    strncpy(ctx->prompt_name, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->prompt_name) - 1); 
     xg_cli_set_prompt(ctx);
 
     char welcome[256];

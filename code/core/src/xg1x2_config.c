@@ -43,6 +43,7 @@ static const xg_device_config_t g_default_config = {
     .netmask = "255.255.255.0",
     .gateway = "192.168.5.1",
     .hostname = "Micas",
+    .cli_passwd = "admin",
     .prompt_name = "Micas",
     .telnet_enabled = 0,
     .ssh_enabled = 1,
@@ -53,6 +54,7 @@ static const xg_device_config_t g_default_config = {
     .snmp_trap_port = 162,
     .syslog_port = 514,
     .timezone = "Asia/Tokyo",
+    .ntp_server = "pool.ntp.org",
 };
 
 /**
@@ -148,13 +150,69 @@ static void load_device_info_from_env(void)
 }
 
 /**
- * @brief 确保配置目录存在
+ * @brief 确保所有必要目录存在（幂等，已存在则跳过）
  */
 static int config_mkdir(void)
 {
+    mkdir(XG_UDISK_ROOT, 0755);
     mkdir(XG1X2_CONFIG_DIR, 0755);
     mkdir(XG1X2_LOG_DIR, 0755);
+    mkdir(XG1X2_SCRIPTS_DIR, 0755);
+    mkdir(XG1X2_UPG_DIR, 0755);
+    mkdir(XG1X2_UPG_PKG_DIR, 0755);
+    mkdir(XG1X2_UPG_TMP_DIR, 0755);
     mkdir(XG1X2_RUN_DIR, 0755);
+    return XG_OK;
+}
+
+/**
+ * @brief 辅助函数：复制文件（用于首次部署启动脚本）
+ */
+static int copy_file(const char *src, const char *dst)
+{
+    FILE *fin = fopen(src, "rb");
+    if (!fin) return -1;
+    FILE *fout = fopen(dst, "wb");
+    if (!fout) { fclose(fin); return -1; }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fin)) > 0) {
+        fwrite(buf, 1, n, fout);
+    }
+    fclose(fin);
+    fclose(fout);
+    return 0;
+}
+
+/**
+ * @brief 首次启动时自动部署启动脚本（幂等，已存在则跳过）
+ */
+static int config_deploy_scripts(void)
+{
+    const char *src, *dst;
+
+    src = "/usr/bin/start_all.sh";
+    dst = XG1X2_SCRIPTS_DIR "/start_all.sh";
+    if (access(dst, F_OK) != 0) {
+        if (copy_file(src, dst) == 0) {
+            chmod(dst, 0755);
+            printf("[Config] Deployed: %s\n", dst);
+        } else {
+            printf("[Config] Warning: %s not found, skip\n", src);
+        }
+    }
+
+    src = "/usr/bin/stop_all.sh";
+    dst = XG1X2_SCRIPTS_DIR "/stop_all.sh";
+    if (access(dst, F_OK) != 0) {
+        if (copy_file(src, dst) == 0) {
+            chmod(dst, 0755);
+            printf("[Config] Deployed: %s\n", dst);
+        } else {
+            printf("[Config] Warning: %s not found, skip\n", src);
+        }
+    }
+
     return XG_OK;
 }
 
@@ -176,6 +234,7 @@ static int config_save_to_file(void)
     fprintf(fp, "  \"netmask\": \"%s\",\n", g_config.netmask);
     fprintf(fp, "  \"gateway\": \"%s\",\n", g_config.gateway);
     fprintf(fp, "  \"hostname\": \"%s\",\n", g_config.hostname);
+    fprintf(fp, "  \"cli_passwd\": \"%s\",\n", g_config.cli_passwd);
     fprintf(fp, "  \"prompt_name\": \"%s\",\n", g_config.prompt_name);
     fprintf(fp, "  \"telnet_enabled\": %d,\n", g_config.telnet_enabled);
     fprintf(fp, "  \"ssh_enabled\": %d,\n", g_config.ssh_enabled);
@@ -197,6 +256,7 @@ static int config_save_to_file(void)
     fprintf(fp, "  \"syslog_6\": \"%s\",\n",
             g_config.syslog_addr[5][0] ? g_config.syslog_addr[5] : "");
     fprintf(fp, "  \"timezone\": \"%s\",\n", g_config.timezone);
+    fprintf(fp, "  \"ntp_server\": \"%s\",\n", g_config.ntp_server);
     fprintf(fp, "  \"serial_dev\": \"%s\",\n",
             g_config.serial_dev[0] ? g_config.serial_dev : "/dev/ttyAS0");
     fprintf(fp, "  \"switch_port\": %d,\n", g_switch_status.current_port);
@@ -229,13 +289,15 @@ static int config_load_from_file(void)
             sscanf(p, "\"netmask\": \"%[^\"]\"", g_config.netmask);
         } else if (strncmp(p, "\"gateway\"", 9) == 0) {
             sscanf(p, "\"gateway\": \"%[^\"]\"", g_config.gateway);
-        } else if (strncmp(p, "\"hostname\"", 10) == 0) {
-            sscanf(p, "\"hostname\": \"%[^\"]\"", g_config.hostname);
-        } else if (strncmp(p, "\"prompt_name\"", 12) == 0) {
+ //       } else if (strncmp(p, "\"hostname\"", 10) == 0) {
+ //           sscanf(p, "\"hostname\": \"%[^\"]\"", g_config.hostname);
+        } else if (strncmp(p, "\"cli_passwd\"", 12) == 0) {
+            sscanf(p, "\"cli_passwd\": \"%[^\"]\"", g_config.cli_passwd);
+        } else if (strncmp(p, "\"prompt_name\"", 13) == 0) {
             sscanf(p, "\"prompt_name\": \"%[^\"]\"", g_config.prompt_name);
-        } else if (strncmp(p, "\"telnet_enabled\"", 15) == 0) {
+        } else if (strncmp(p, "\"telnet_enabled\"", 16) == 0) {
             sscanf(p, "\"telnet_enabled\": %d", &g_config.telnet_enabled);
-        } else if (strncmp(p, "\"ssh_enabled\"", 12) == 0) {
+        } else if (strncmp(p, "\"ssh_enabled\"", 13) == 0) {
             sscanf(p, "\"ssh_enabled\": %d", &g_config.ssh_enabled);
         } else if (strncmp(p, "\"log_enabled\"", 12) == 0) {
             sscanf(p, "\"log_enabled\": %d", &g_config.log_enabled);
@@ -249,7 +311,7 @@ static int config_load_from_file(void)
             sscanf(p, "\"snmp_version\": \"%[^\"]\"", g_config.snmp_version);
         } else if (strncmp(p, "\"snmp_community\"", 16) == 0) {
             sscanf(p, "\"snmp_community\": \"%[^\"]\"", g_config.snmp_community);
-        } else if (strncmp(p, "\"snmp_trap_port\"", 15) == 0) {
+        } else if (strncmp(p, "\"snmp_trap_port\"", 16) == 0) {
             sscanf(p, "\"snmp_trap_port\": %d", &g_config.snmp_trap_port);
         } else if (strncmp(p, "\"syslog_port\"", 13) == 0) {
             sscanf(p, "\"syslog_port\": %d", &g_config.syslog_port);
@@ -317,14 +379,23 @@ static int config_load_from_file(void)
             sscanf(p, "\"syslog_5\": \"%[^\"]\"", g_config.syslog_addr[4]);
         } else if (strncmp(p, "\"syslog_6\"", 10) == 0) {
             sscanf(p, "\"syslog_6\": \"%[^\"]\"", g_config.syslog_addr[5]);
-        } else if (strncmp(p, "\"timezone\"", 9) == 0) {
+        } else if (strncmp(p, "\"timezone\"", 10) == 0) {
             sscanf(p, "\"timezone\": \"%[^\"]\"", g_config.timezone);
+        } else if (strncmp(p, "\"ntp_server\"", 12) == 0) {
+            sscanf(p, "\"ntp_server\": \"%[^\"]\"", g_config.ntp_server);            
         } else if (strncmp(p, "\"serial_dev\"", 12) == 0) {
             sscanf(p, "\"serial_dev\": \"%[^\"]\"", g_config.serial_dev);
         }
     }
 
     fclose(fp);
+
+    char sys_host[64];
+    if (gethostname(sys_host, sizeof(sys_host) - 1) == 0)
+        XG_STRCPY(g_config.hostname, sys_host);
+    else
+        XG_STRCPY(g_config.hostname, g_default_config.hostname);
+
     return XG_OK;
 }
 
@@ -338,6 +409,7 @@ int xg_config_load(void)
     config_module_init();
     load_device_info_from_env();
     config_mkdir();
+    config_deploy_scripts();
     config_load_from_file();
     xg_config_load_users();  /* 加载本地用户数据库 */
 
@@ -464,6 +536,23 @@ const char* xg_config_get_prompt_name(void)
     return g_config.prompt_name;
 }
 
+int xg_config_set_cli_passwd(const char *passwd)
+{
+    if (!passwd) {
+        return XG_ERR_INVALID_PARAM;
+    }
+    pthread_mutex_lock(&g_config_mutex);
+    XG_STRCPY(g_config.cli_passwd, passwd);
+    pthread_mutex_unlock(&g_config_mutex);
+    xg_config_save();
+    return XG_OK;
+}
+
+const char* xg_config_get_cli_passwd(void)
+{
+    return g_config.cli_passwd;
+}
+
 /**
  * @brief 设置SSH使能
  */
@@ -559,6 +648,21 @@ int xg_config_set_timezone(const char *timezone)
     return XG_OK;
 }
 
+/**
+ * @brief 设置ntp server
+ */
+int xg_config_set_ntpserver(const char *ntpserver)
+{
+    if (!ntpserver) {
+        return XG_ERR_INVALID_PARAM;
+    }
+
+    pthread_mutex_lock(&g_config_mutex);
+    XG_STRCPY(g_config.ntp_server, ntpserver);
+    pthread_mutex_unlock(&g_config_mutex);
+    return XG_OK;
+}
+
 const char* xg_config_get_serial_dev(void)
 {
     if (g_config.serial_dev[0]) return g_config.serial_dev;
@@ -574,6 +678,11 @@ int xg_config_restore(void)
 
     memcpy(&g_config, &g_default_config, sizeof(g_config));
 
+#if XG_ARCH_ARM
+    /* 切换光路到 Port1（安全优先） */
+    xg_gpio_switch_set(1);
+#endif
+
     g_switch_status.current_port = 1;
     g_switch_status.switch_count = 0;
     g_switch_status.last_switch_time = 0;
@@ -582,8 +691,18 @@ int xg_config_restore(void)
 
     /* 删除配置文件，触发重新初始化 */
     unlink(XG1X2_CONFIG_FILE);
-    unlink(XG1X2_PASSWD_FILE);
     unlink(USER_FILE);
+
+    /* 删除 VLAN 配置 */
+    unlink(XG1X2_CONFIG_DIR "/vlan.json");
+
+    /* 删除 SNMP Trap 配置 */
+    unlink(XG1X2_SNMPTRAP_FILE);
+
+#if XG_ARCH_ARM
+    /* 清理 Linux VLAN 接口（如 mgmt0.10 等） */
+    system("for v in $(ip link show 2>/dev/null | grep -oP 'mgmt0\\.\\K[0-9]+'); do ip link del mgmt0.$v 2>/dev/null; done");
+#endif
 
     return XG_OK;
 }
@@ -670,34 +789,10 @@ int xg_config_update_switch_status(int port)
  */
 int xg_config_get_password(char *pwd, int pwd_len)
 {
-    FILE *fp;
-    char line[64];
-
     if (!pwd || pwd_len <= 0) {
         return XG_ERR_INVALID_PARAM;
     }
-
-    fp = fopen(XG1X2_PASSWD_FILE, "r");
-    if (!fp) {
-        /* 密码文件不存在，返回默认密码 */
-        if (pwd_len > 0) {
-            snprintf(pwd, pwd_len, "admin");
-        }
-        return XG_OK;
-    }
-
-    if (fgets(line, sizeof(line), fp)) {
-        /* 去掉换行符 */
-        int len = strlen(line);
-        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r')) {
-            line[--len] = '\0';
-        }
-        snprintf(pwd, pwd_len, "%s", line);
-    } else {
-        snprintf(pwd, pwd_len, "admin");
-    }
-
-    fclose(fp);
+    snprintf(pwd, pwd_len, "%s", g_config.cli_passwd);
     return XG_OK;
 }
 
@@ -707,21 +802,10 @@ int xg_config_get_password(char *pwd, int pwd_len)
  */
 int xg_config_set_password(const char *pwd)
 {
-    FILE *fp;
-
     if (!pwd) {
         return XG_ERR_INVALID_PARAM;
     }
-
-    fp = fopen(XG1X2_PASSWD_FILE, "w");
-    if (!fp) {
-        return XG_ERR;
-    }
-
-    fprintf(fp, "%s", pwd);
-    fclose(fp);
-
-    return XG_OK;
+    return xg_config_set_cli_passwd(pwd);
 }
 
 /**

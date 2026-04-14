@@ -62,7 +62,7 @@ static void* client_handler(void *arg)
     ctx->priv_level = 0;
     xg_config_load();  /* 加载配置文件 */
     const char *hn = xg_config_get_prompt_name();
-    strncpy(ctx->hostname, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->hostname) - 1);
+    strncpy(ctx->prompt_name, (hn && hn[0]) ? hn : "Micas", sizeof(ctx->prompt_name) - 1); 
     strncpy(ctx->cli_user, "operator", sizeof(ctx->cli_user) - 1);
     xg_cli_set_prompt(ctx);
 
@@ -165,22 +165,14 @@ static void shell_mode(void)
     xg_cli_context_t ctx;
     xg_config_load();
     xg_cli_init(&ctx, CLI_TYPE_NET, STDIN_FILENO);
-
-    const char *hn = xg_config_get_prompt_name();
-    if (hn && hn[0]) {
-        strncpy(ctx.hostname, hn, sizeof(ctx.hostname) - 1);
-        xg_cli_set_prompt(&ctx);
-    }
-
     printf("\r\nOSW-BOX Optical Switch CLI\r\n");
     printf("Version: " XG1X2_VERSION_STR "\r\n");
     printf("Type 'help' for commands. Type 'exit' to quit.\r\n\r\n");
 
-    /* === SSH 登录流程（参考 client_handler，与 Telnet 行为一致）=== */
+    /* === SSH 登录流程 === */
     char username[64] = {0};
     char password[64] = {0};
 
-    /* 读用户名（TTY 回显） */
     printf("Username: ");
     fflush(stdout);
     if (fgets(username, sizeof(username), stdin) == NULL) {
@@ -190,7 +182,6 @@ static void shell_mode(void)
     username[strcspn(username, "\r\n")] = '\0';
     printf("\r\n");
 
-    /* 读密码（TTY 无回显） */
     printf("Password: ");
     fflush(stdout);
     if (cli_read_line_noecho(STDIN_FILENO, password, sizeof(password)) <= 0) {
@@ -200,7 +191,6 @@ static void shell_mode(void)
     }
     printf("\r\n");
 
-    /* UDS 验证 */
     int ulen = strlen(username);
     int plen = strlen(password);
     char data[256];
@@ -213,10 +203,9 @@ static void shell_mode(void)
     uint32_t rlen = sizeof(rsp);
     int login_ret = call_core(XG_CMD_USER_LOGIN, data, ulen + 1 + plen + 1, rsp, rlen);
 
-    memset(password, 0, sizeof(password));  /* 及时清零 */
+    memset(password, 0, sizeof(password));
 
     if (login_ret == XG_OK && strncmp(rsp, "LOGIN_OK:", 9) == 0) {
-        /* 解析权限和用户名 */
         char *p = rsp + 9;
         ctx.priv_level = atoi(p);
         p = strchr(p, ':');
