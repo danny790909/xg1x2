@@ -33,6 +33,7 @@
  * 全局变量
  * ============================================ */
 static pthread_mutex_t   g_ntp_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char              g_ntp_server[64] = "pool.ntp.org";
 static char              g_timezone[32] = "Asia/Tokyo";
 static int               g_ntp_synced    = 0;
 static int               g_ntp_last_offset = 0;
@@ -89,7 +90,6 @@ static int set_timezone_internal(const char *tz)
  */
 int xg_ntp_init(const char *server, const char *timezone, int interval_sec)
 {
-    (void)server;
     (void)interval_sec;
 
     pthread_mutex_lock(&g_ntp_mutex);
@@ -97,10 +97,15 @@ int xg_ntp_init(const char *server, const char *timezone, int interval_sec)
         strncpy(g_timezone, timezone, sizeof(g_timezone) - 1);
         g_timezone[sizeof(g_timezone) - 1] = '\0';
     }
+    if (server && server[0]) {
+        strncpy(g_ntp_server, server, sizeof(g_ntp_server) - 1);
+        g_ntp_server[sizeof(g_ntp_server) - 1] = '\0';
+    }
     set_timezone_internal(g_timezone);
     pthread_mutex_unlock(&g_ntp_mutex);
 
-    printf("[NTP] Initialized: timezone=%s (chronyd handles sync)\n", g_timezone);
+    printf("[NTP] Initialized: server=%s timezone=%s (chronyc handles sync)\n",
+           g_ntp_server, g_timezone);
     return XG_OK;
 }
 
@@ -152,6 +157,28 @@ int xg_ntp_set_timezone(const char *tz)
 }
 
 /**
+ * @brief 设置 NTP 服务器地址（仅更新内存缓存）
+ * @param ns NTP 服务器域名或 IP（如 "pool.ntp.org"）
+ * @return 0 成功，负值失败
+ */
+int xg_ntp_set_ntpserver(const char *ns)
+{
+    if (!ns || !ns[0]) return -2;
+
+
+    pthread_mutex_lock(&g_ntp_mutex);
+    strncpy(g_ntp_server, ns, sizeof(g_ntp_server) - 1);
+    g_ntp_server[sizeof(g_ntp_server) - 1] = '\0';
+    pthread_mutex_unlock(&g_ntp_mutex);
+
+
+    return 0;
+}
+
+
+
+
+/**
  * @brief 获取 NTP 状态信息（从 chronyc tracking 读取）
  * @param info 输出缓冲区
  */
@@ -161,6 +188,7 @@ void xg_ntp_get_info(xg_ntp_info_t *info)
 
     pthread_mutex_lock(&g_ntp_mutex);
     memset(info, 0, sizeof(xg_ntp_info_t));
+    strncpy(info->ntp_server, g_ntp_server, sizeof(info->ntp_server) - 1);
     strncpy(info->timezone, g_timezone, sizeof(info->timezone) - 1);
     info->synced          = g_ntp_synced;
     info->last_offset_ms = g_ntp_last_offset;

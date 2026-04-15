@@ -1,14 +1,20 @@
 #!/bin/sh
 # XG1X2 init script for Buildroot
 # 正确读取 U-Boot 环境变量 autostart_apps
+SOURCE_DIR="/usr/bin/xg1x2"
+TARGET_DIR="/mnt/UDISK/xg1x2"
 
-CONFIG_FILE="/mnt/UDISK/xg1x2/param/config.json"
+# 子目录定义（基于上面两个变量，不再硬编码）
+SCRIPTS_SRC="${SOURCE_DIR}"
+SCRIPTS_DEST="${TARGET_DIR}/scripts"
+
+PARAM_SRC="${SOURCE_DIR}"
+PARAM_DEST="${TARGET_DIR}/param"
 
 # ============================================================
 # NTP 同步：触发 chrony 立即步进时钟
 # ============================================================
 do_ntp_sync() {
-    # 5 秒超时执行 chronyc makestep，成功/失败都继续
     echo "[S99] NTP sync: triggering chronyc makestep"
     if timeout 5 /usr/bin/chronyc makestep 2>/dev/null; then
         echo "[S99] NTP sync OK"
@@ -17,11 +23,78 @@ do_ntp_sync() {
     fi
 }
 
+# ============================================================
+# 创建必要的目录
+# ============================================================
+do_create_dirs() {
+    echo "[S99] Creating directories..."
+    mkdir -p "${TARGET_DIR}"
+    mkdir -p "${PARAM_DEST}"
+    mkdir -p "${SCRIPTS_DEST}"
+    mkdir -p "${TARGET_DIR}/upgrade"
+    mkdir -p "${TARGET_DIR}/upgrade/pkg"
+    mkdir -p "${TARGET_DIR}/upgrade/tmp"
+    mkdir -p "${TARGET_DIR}/log"    
+    chmod -R 777 "${TARGET_DIR}"
+    echo "[S99] Directories created"
+}
+
+# ============================================================
+# 拷贝启动/停止脚本（如果目标不存在）
+# ============================================================
+do_copy_scripts() {
+    echo "[S99] Copying scripts if needed..."
+
+    # start_all.sh
+    local src="${SCRIPTS_SRC}/start_all.sh"
+    local dest="${SCRIPTS_DEST}/start_all.sh"
+    if [ ! -f "${dest}" ] && [ -f "${src}" ]; then
+        cp -f "${src}" "${dest}"
+        chmod +x "${dest}"
+        echo "[S99] Copied start_all.sh"
+    fi
+
+    # stop_all.sh
+    src="${SCRIPTS_SRC}/stop_all.sh"
+    dest="${SCRIPTS_DEST}/stop_all.sh"
+    if [ ! -f "${dest}" ] && [ -f "${src}" ]; then
+        cp -f "${src}" "${dest}"
+        chmod +x "${dest}"
+        echo "[S99] Copied stop_all.sh"
+    fi
+
+    # config.json
+    src="${PARAM_SRC}/config.json"
+    dest="${PARAM_DEST}/config.json"
+    if [ ! -f "${dest}" ] && [ -f "${src}" ]; then
+        cp -f "${src}" "${dest}"
+        chmod 644 "${dest}"  # 配置文件不需要+x
+        echo "[S99] Copied config.json"
+    fi
+
+    # users
+    src="${PARAM_SRC}/users"
+    dest="${PARAM_DEST}/users"
+    if [ ! -f "${dest}" ] && [ -f "${src}" ]; then
+        cp -f "${src}" "${dest}"
+        chmod 644 "${dest}"
+        echo "[S99] Copied users"
+    fi
+
+    # cli_passwd
+    src="${PARAM_SRC}/cli_passwd"
+    dest="${PARAM_DEST}/cli_passwd"
+    if [ ! -f "${dest}" ] && [ -f "${src}" ]; then
+        cp -f "${src}" "${dest}"
+        chmod 644 "${dest}"
+        echo "[S99] Copied cli_passwd"
+    fi
+}
+
 case "$1" in
   start)
     # 从 U-Boot 读取环境变量
     autostart_val=$(fw_printenv -n autostart_apps 2>/dev/null)
-
     # 如果变量不存在，默认=1（启动）
     if [ -z "$autostart_val" ]; then
       autostart_val=1
@@ -31,24 +104,29 @@ case "$1" in
     if [ "$autostart_val" -gt 0 ]; then
       echo "autostart_apps=$autostart_val → autostart apps"
       do_ntp_sync
-      exec /mnt/UDISK/xg1x2/scripts/start_all.sh &>/dev/null &
+      do_create_dirs
+      do_copy_scripts
+      exec "${SCRIPTS_DEST}/start_all.sh" &>/dev/null &
     else
       echo "autostart_apps=$autostart_val → not autostart apps"
     fi
     ;;
 
   stop)
-    exec /mnt/UDISK/xg1x2/scripts/stop_all.sh
+    exec "${SCRIPTS_DEST}/stop_all.sh"
     ;;
 
   restart)
     do_ntp_sync
-    exec /mnt/UDISK/xg1x2/scripts/stop_all.sh
+    do_create_dirs
+    do_copy_scripts
+    exec "${SCRIPTS_DEST}/stop_all.sh"
     sleep 2
-    exec /mnt/UDISK/xg1x2/scripts/start_all.sh &>/dev/null &
+    exec "${SCRIPTS_DEST}/start_all.sh" &>/dev/null &
     ;;
 
   *)
     echo "Usage: $0 {start|stop|restart}"
     exit 1
+    ;;
 esac

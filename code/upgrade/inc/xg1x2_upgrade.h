@@ -212,6 +212,19 @@ int xg1x2_upgrade_cancel(void);
 /* ============================================
  * 获取错误描述
  * ============================================ */
+
+/**
+ * @brief 获取验证错误的文字描述（对应 do_verify() 正数错误码）
+ * @param err_code do_verify() 返回的错误码（0=成功，1~11=错误）
+ * @return 错误描述字符串
+ */
+const char* xg1x2_verify_strerror(int err_code);
+
+/**
+ * @brief 获取升级执行错误的文字描述（对应 do_apply() 正数错误码）
+ * @param err_code do_apply() 返回的错误码（0=成功，1~4=错误）
+ * @return 错误描述字符串
+ */
 const char* xg1x2_upgrade_strerror(int err_code);
 
 /* ============================================

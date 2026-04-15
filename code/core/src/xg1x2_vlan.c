@@ -68,7 +68,29 @@ void xg_vlan_init(void)
     g_vlan.num_vlans = 1;
 
     /* 从文件加载已保存的配置（不使用锁，已持有） */
-    xg_vlan_load_unlocked();
+    if (xg_vlan_load_unlocked() != XG_OK) {
+        /* 文件不存在，写入默认 VLAN 配置 */
+        FILE *fp = fopen(VLAN_CFG_FILE, "w");
+        if (fp) {
+            fprintf(fp, "{\n");
+            fprintf(fp, "  \"enabled\": %d,\n", g_vlan.enabled);
+            fprintf(fp, "  \"port_mode\": %d,\n", g_vlan.port_mode);
+            fprintf(fp, "  \"mgmt_vid\": %d,\n", g_vlan.mgmt_vid);
+            fprintf(fp, "  \"num_vlans\": %d,\n", g_vlan.num_vlans);
+            fprintf(fp, "  \"entries\": [\n");
+            for (int i = 0; i < g_vlan.num_vlans; i++) {
+                xg_vlan_entry_t *e = &g_vlan.entries[i];
+                fprintf(fp, "    {\"vid\":%d,\"name\":\"%s\",\"port_mask\":%d,"
+                        "\"tagged_mask\":%d,\"pvid\":%d,\"active\":%d}%s\n",
+                        e->vid, e->name, e->port_mask,
+                        e->tagged_mask, e->pvid, e->active,
+                        (i < g_vlan.num_vlans - 1) ? "," : "");
+            }
+            fprintf(fp, "  ]\n}\n");
+            fclose(fp);
+            printf("[VLAN] Created default %s\n", VLAN_CFG_FILE);
+        }
+    }
 
     g_vlan_initialized = 1;
     pthread_mutex_unlock(&g_vlan_mutex);

@@ -225,8 +225,9 @@ int xg_biz_config_set(const char *key, const char *value)
         return XG_ERR;
     } else if (strcmp(key, "timezone") == 0) {
         return xg_config_set_timezone(value);
+    } else if (strcmp(key, "ntp") == 0) {
+        return xg_config_set_ntpserver(value);
     }
-
     return XG_ERR_NOT_SUPPORTED;
 }
 
@@ -271,6 +272,8 @@ int xg_biz_config_get(const char *key, char *value, int len)
         }
     } else if (strcmp(key, "timezone") == 0) {
         snprintf(value, len, "%s", cfg->timezone);
+    } else if (strcmp(key, "ntp") == 0) {
+        snprintf(value, len, "%s", cfg->ntp_server);        
     } else {
         return XG_ERR_NOT_FOUND;
     }
@@ -286,6 +289,7 @@ int xg_biz_reboot(void)
     xg_log(XG_LOG_WARN, LOG_SOURCE_SYSTEM, "System rebooting...");
     xg_config_save();
     printf("[Core] System will reboot in 3 seconds...\n");
+    xg_watchdog_close();   // 停喂狗线程 + disarm，看门狗不再触发复位
     sleep(3);
     sync();
     reboot(LINUX_REBOOT_CMD_RESTART);
@@ -298,6 +302,8 @@ int xg_biz_reboot(void)
 int xg_biz_restore(void)
 {
     xg_log(XG_LOG_WARN, LOG_SOURCE_SYSTEM, "Restoring factory defaults");
+    unlink(XG1X2_LOG_CLI_FILE);
+    unlink(XG1X2_LOG_SYS_FILE);
     xg_config_restore();
     return xg_biz_reboot();
 }
@@ -359,4 +365,15 @@ int xg_biz_ntp_set_timezone(const char *tz)
     return ret;
 }
 
-
+/**
+ * @brief 设置ntp server
+ */
+int xg_biz_ntp_set_ntpserver(const char *ns)
+{
+    if (!ns || !ns[0]) return XG_ERR_INVALID_PARAM;
+    int ret = xg_ntp_set_ntpserver(ns);
+    if (ret == XG_OK) {
+        xg_config_set_ntpserver(ns);
+    }
+    return ret;
+}

@@ -49,6 +49,7 @@ OBJS := \
     src/xg1x2_biz.o \
     src/xg1x2_vlan.o \
     src/xg1x2_ntp.o \
+    src/xg1x2_watchdog.o \
     src/unpacker.o \
     src/upgrade.o
 

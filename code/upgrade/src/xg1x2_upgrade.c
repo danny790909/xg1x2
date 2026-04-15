@@ -129,10 +129,7 @@ static int do_download(const char *url, const char *local_name);
 static int get_partition_from_env(char *active, char *standby, int len);
 
 /* 同事实现的解包+验证（A/B双分区dd写入）回调 */
-extern int lx_do_unpack_and_verify(const char *filepath,
-                                   xg_upg_hash_type_t hash_type,
-                                   const char *expected);
-extern int lx_do_apply(const char *pkg_path);
+/* lx_do_unpack_and_verify / lx_do_apply 已移除（死代码） */
 
 /* 回滚计数器检查（10分钟定时器） */
 static void* rollback_timer_thread(void *arg);
@@ -143,27 +140,49 @@ static int read_uboot_env(const char *key, char *buf, int buflen);
 /* ============================================
  * 错误码描述
  * ============================================ */
-static const char* g_err_strings[] = {
-    "OK",
-    "General error",
-    "Invalid parameter",
-    "Download failed",
-    "Verify failed",
-    "Apply failed",
-    "Rollback failed",
-    "Upgrade in progress",
-    "No package found",
-    "Authentication failed",
-    "Operation cancelled",
-};
 
+/* ---- do_verify() 正数错误码文字映射 ---- */
+const char* xg1x2_verify_strerror(int err_code)
+{
+    static const char* g_verify_err_strings[] = {
+        [0]  = "OK",
+        [1]  = "Invalid arguments(1)",
+        [2]  = "Cannot open file(2)",
+        [3]  = "Failed to read info(3)",
+        [4]  = "Cannot create temp info file(4)",
+        [5]  = "Info file incomplete(5)",
+        [6]  = "Cannot create temp package file(6)",
+        [7]  = "Failed to parse info file(7)",
+        [8]  = "MD5 mismatch (package corrupted)(8)",
+        [9]  = "Insufficient disk space(9)",
+        [10] = "Tar extraction failed(10)",
+        [11] = "File verification failed(11)",
+    };
+
+    if (err_code < 0 || err_code >= (int)(sizeof(g_verify_err_strings)/sizeof(g_verify_err_strings[0]))) {
+        return "Verify: Unknown error";
+    }
+    return g_verify_err_strings[err_code] ? g_verify_err_strings[err_code] : "Verify: Unknown error";
+}
+
+/* ---- do_apply() 正数错误码文字映射 ---- */
 const char* xg1x2_upgrade_strerror(int err_code)
 {
-    int idx = -err_code;
-    if (idx < 0 || idx >= (int)(sizeof(g_err_strings)/sizeof(g_err_strings[0]))) {
-        return "Unknown error";
+    static const char* g_apply_err_strings[] = {
+        [0] = "OK",
+        [1] = "dd write failed(1)",
+        [2] = "Failed to read UBoot env(2)",
+        [3] = "Failed to write UBoot env(3)",
+        [4] = "Failed to delete temp file(4)",
+    };
+
+    if (err_code < 0) {
+        return "Apply: Unknown error";
     }
-    return g_err_strings[idx] ? g_err_strings[idx] : "Unknown error";
+    if (err_code >= (int)(sizeof(g_apply_err_strings)/sizeof(g_apply_err_strings[0]))) {
+        return "Apply: Unknown error";
+    }
+    return g_apply_err_strings[err_code] ? g_apply_err_strings[err_code] : "Apply: Unknown error";
 }
 
 /* ============================================
@@ -215,11 +234,7 @@ int xg1x2_upgrade_init(void)
     g_upg_initialized = 1;
     pthread_mutex_unlock(&g_upg_mutex);
 
-    /* 注册同事实现的回调（解包验证 + A/B分区写入） */
-    g_verify_fn = lx_do_unpack_and_verify;
-    g_apply_fn  = lx_do_apply;
-    printf("[Upgrade] Verify callback: lx_do_unpack_and_verify\n");
-    printf("[Upgrade] Apply callback:  lx_do_apply\n");
+    /* 回调已移除（core 直接调用 do_verify/do_apply） */
 
     /* 启动 10 分钟回滚计数器定时器 */
     pthread_t tid;
@@ -722,9 +737,9 @@ int xg1x2_upgrade_verify(const char *pkg_path,
         g_upg_status.state = XG_UPG_STATE_FAILED;
         g_upg_status.error_code = XG_UPG_ERR_VERIFY;
         snprintf(g_upg_status.last_error, sizeof(g_upg_status.last_error),
-                 "Verify failed: %s", xg1x2_upgrade_strerror(ret));
+                 "Verify failed: %s", xg1x2_verify_strerror(ret));
         pthread_mutex_unlock(&g_upg_mutex);
-        printf("[Upgrade] Verify failed: %s\n", xg1x2_upgrade_strerror(ret));
+        printf("[Upgrade] Verify failed: %s\n", xg1x2_verify_strerror(ret));
     }
 
     return ret;

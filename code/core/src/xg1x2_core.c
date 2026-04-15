@@ -28,6 +28,7 @@
 #include "../inc/xg1x2_vlan.h"
 #include "../inc/xg1x2_ntp.h"
 #include "../inc/xg1x2_biz.h"
+#include "../inc/xg1x2_watchdog.h"
 #include "../../driver/inc/xg1x2_gpio.h"
 #include "../../lib/xg1x2_uds.h"
 #include "../../log/inc/xg1x2_log.h"
@@ -828,22 +829,19 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
             } else {
                 snprintf(tmp, sizeof(tmp), "Download failed: %s",
                          xg1x2_upgrade_strerror(r));
-                ret = XG_ERR;
             }
             break;
         }
 
         case XG_CMD_FW_VERIFY: {
             ret = do_verify(DOWNLOAD_UPGRADE_FILE_PATH);
-            snprintf(tmp, sizeof(tmp), "%s",
-                     ret == XG_UPG_OK ? "Verify OK" : "Verify failed");
+            snprintf(tmp, sizeof(tmp), "%s", xg1x2_verify_strerror(ret));
             break;
         }
 
         case XG_CMD_FW_APPLY: {
             ret = do_apply();
-            snprintf(tmp, sizeof(tmp), "%s",
-                     ret == XG_UPG_OK ? "Apply OK" : "Apply failed");
+            snprintf(tmp, sizeof(tmp), "%s", xg1x2_upgrade_strerror(ret));
             break;
         }
 
@@ -867,6 +865,7 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
 
     /* 通用返回处理 */
     if (out_data && out_len) {
+        /*
         if (ret == XG_OK && tmp[0]) {
             strncpy(out_data, tmp, *out_len - 1);
             ((char*)out_data)[*out_len - 1] = '\0';
@@ -875,6 +874,17 @@ int xg_core_handle_cmd(uint16_t cmd, const void *in_data, uint32_t in_len,
             snprintf(out_data, *out_len, "Error: %s", xg_strerror(ret));
             *out_len = strlen(out_data) + 1;
         }
+        */
+        if (tmp[0]) {
+            strncpy(out_data, tmp, *out_len - 1);
+            ((char*)out_data)[*out_len - 1] = '\0';
+            *out_len = strlen(out_data) + 1;
+        } else {
+            if (ret != XG_OK) {
+                snprintf(out_data, *out_len, "Error: %s", xg_strerror(ret));
+                *out_len = strlen(out_data) + 1;
+            }
+        }        
     }
 
     return ret;
@@ -1008,6 +1018,16 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[Core] GPIO init failed: %d\n", ret);
     }
 
+    /* 初始化看门狗（ARM，x86 跳过） */
+#if XG_ARCH_ARM
+    printf("[Core] Initializing watchdog...\n");
+    if (xg_watchdog_init(15) == 0) {
+        printf("[Core] Watchdog started (timeout=15s)\n");
+    } else {
+        fprintf(stderr, "[Core] Watchdog init failed, continue without watchdog\n");
+    }
+#endif
+    
     /* 初始化日志系统 */
     printf("[Core] Initializing logging...\n");
     ret = xg_log_init();
@@ -1116,6 +1136,10 @@ int main(int argc, char *argv[])
     stop_switch_monitor();
     stop_breathing_led();
     xg_ntp_stop();
+
+#if XG_ARCH_ARM
+    xg_watchdog_close();
+#endif
 
     if (g_trap_fifo_fd >= 0) {
         close(g_trap_fifo_fd);

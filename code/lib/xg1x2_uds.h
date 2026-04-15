@@ -7,6 +7,8 @@
 #define _XG1X2_UDS_H_
 
 #include <stdint.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 /* UDS 客户端 */
 struct xg_uds_client_s {

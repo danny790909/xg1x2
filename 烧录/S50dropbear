@@ -1,0 +1,71 @@
+#!/bin/sh
+#
+# Starts dropbear sshd.
+#
+# Allow a few customizations from a config file
+test -r /etc/default/dropbear && . /etc/default/dropbear
+
+# 读取 ssh_enabled（配置文件不存在或ssh_enabled非0时，均启动dropbear）
+CONFIG_FILE="/mnt/UDISK/xg1x2/param/config.json"
+if [ -f "$CONFIG_FILE" ]; then
+    SSH_ENABLED=$(grep -o '"ssh_enabled": *[01]' "$CONFIG_FILE" 2>/dev/null | grep -o '[01]')
+    [ -z "$SSH_ENABLED" ] && SSH_ENABLED="1"
+else
+    SSH_ENABLED="1"
+fi
+
+if [ "$SSH_ENABLED" = "0" ]; then
+    echo "[dropbear] ssh_enabled=$SSH_ENABLED, dropbear not started"
+    exit 0
+fi
+
+start() {
+	# DROPBEAR_ARGS="-I 3600 -K 30" # 1小时超时 + 30秒心跳
+	# 这一行是关键：永不超时 + 30秒心跳
+	DROPBEAR_ARGS="-I 0 -K 30"
+	# If /etc/dropbear is a symlink to /var/run/dropbear, and
+	#   - the filesystem is RO (i.e. we can not rm the symlink),
+	#     create the directory pointed to by the symlink.
+	#   - the filesystem is RW (i.e. we can rm the symlink),
+	#     replace the symlink with an actual directory
+	if [ -L /etc/dropbear \
+	     -a "$(readlink /etc/dropbear)" = "/var/run/dropbear" ]
+	then
+		if rm -f /etc/dropbear >/dev/null 2>&1; then
+			mkdir -p /etc/dropbear
+		else
+			echo "No persistent location to store SSH host keys. New keys will be"
+			echo "generated at each boot. Are you sure this is what you want to do?"
+			mkdir -p "$(readlink /etc/dropbear)"
+		fi
+	fi
+	printf "Starting dropbear sshd: "
+	umask 077
+	start-stop-daemon -S -q -p /var/run/dropbear.pid \
+		--exec /usr/sbin/dropbear -- $DROPBEAR_ARGS
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+}
+stop() {
+	printf "Stopping dropbear sshd: "
+	start-stop-daemon -K -q -p /var/run/dropbear.pid
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+}
+restart() {
+	stop
+	start
+}
+case "$1" in
+  start)
+  	start
+	;;
+  stop)
+  	stop
+	;;
+  restart|reload)
+  	restart
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+exit $?

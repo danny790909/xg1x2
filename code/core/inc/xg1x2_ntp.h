@@ -28,6 +28,7 @@ typedef enum {
  * @brief NTP 状态信息（供 CLI 显示）
  */
 typedef struct {
+    char        ntp_server[64];     /* ntp server */
     char        timezone[32];     /* 当前时区 */
     int         synced;          /* 是否已同步 */
     int         interval_sec;    /* Stratum（chronyc tracking） */
@@ -62,6 +63,13 @@ int xg_ntp_sync_once(void);
  * @return 0 成功，负值失败
  */
 int xg_ntp_set_timezone(const char *tz);
+
+/**
+ * @brief 设置ntp server
+ * @param tz 时区字符串（如 "pool.ntp.org"）
+ * @return 0 成功，负值失败
+ */
+int xg_ntp_set_ntpserver(const char *ns);
 
 /**
  * @brief 获取 NTP 状态信息

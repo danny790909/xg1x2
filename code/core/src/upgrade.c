@@ -10,14 +10,14 @@
 #define KERNEL_IMG "/mnt/UDISK/u123/upgrade/kernel.img"
 #define ROOTFS_IMG "/mnt/UDISK/u123/upgrade/rootfs.img"
 
-/* ´íÎóÂë¶¨Òå */
-#define SUCCESS                 0
-#define ERR_DD_FAILED          -1
-#define ERR_ENV_READ_FAILED    -2
-#define ERR_ENV_WRITE_FAILED   -3
-#define ERR_FILE_DELETE_FAILED -4
+/* é”™è¯¯ç å®šä¹‰ï¼š0=æˆåŠŸï¼Œæ­£æ•°=é”™è¯¯ */
+#define DO_APPLY_OK                0
+#define DO_APPLY_ERR_DD_FAILED     1
+#define DO_APPLY_ERR_ENV_READ      2
+#define DO_APPLY_ERR_ENV_WRITE     3
+#define DO_APPLY_ERR_FILE_DELETE   4
 
-/* ¶ÁÈ¡ U-Boot »·¾³±äÁ¿£¬Èô±äÁ¿²»´æÔÚ»ò¶ÁÈ¡Ê§°Ü·µ»Ø -1 */
+/* ï¿½ï¿½È¡ U-Boot ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ú»ï¿½ï¿½È¡Ê§ï¿½Ü·ï¿½ï¿½ï¿½ -1 */
 static int read_uboot_env(const char *name, int *value) {
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "fw_printenv -n %s 2>/dev/null", name);
@@ -35,7 +35,7 @@ static int read_uboot_env(const char *name, int *value) {
     return -1;
 }
 
-/* ÉèÖÃ U-Boot »·¾³±äÁ¿ */
+/* ï¿½ï¿½ï¿½ï¿½ U-Boot ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ */
 static int write_uboot_env(const char *name, const char *value) {
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "fw_setenv %s %s", name, value);
@@ -47,7 +47,7 @@ int do_apply() {
     int current;
     char cmd[256];
     char rfcmd[256]={0};
-    char new_bootcmd[256]={0};  /* ×ã¹»´æ·ÅÄ¿±êÃüÁî */
+    char new_bootcmd[256]={0};  /* ï¿½ã¹»ï¿½ï¿½ï¿½Ä¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ */
     int ret;
     int need_save_bcmd = 0;
     ulong boot_rootfs, boot_kernel;
@@ -62,7 +62,7 @@ int do_apply() {
             boot_kernel = current;
         }
 
-    /* ´¦Àí kernel.img */
+    /* ï¿½ï¿½ï¿½ï¿½ kernel.img */
     if (stat(KERNEL_IMG, &st) == 0) {
     	need_save_bcmd = 1;
     	upgrade_kernel = 1;
@@ -82,7 +82,7 @@ int do_apply() {
         ret = system(cmd);
         if (ret != 0) {
             fprintf(stderr, "dd command failed for kernel.img (exit code %d)\n", ret);
-            return ERR_DD_FAILED;
+            return DO_APPLY_ERR_DD_FAILED;
         }
 
         
@@ -90,7 +90,7 @@ int do_apply() {
         printf("kernel.img does not exist, skipping.\n");
     }
 
-    /* ´¦Àí rootfs.img */
+    /* ï¿½ï¿½ï¿½ï¿½ rootfs.img */
     if (read_uboot_env("boot_rootfs", &current) != 0) {
             current = 0;
             boot_rootfs = 0;
@@ -121,12 +121,12 @@ int do_apply() {
         ret = system(cmd);
         if (ret != 0) {
             fprintf(stderr, "dd command failed for rootfs.img (exit code %d)\n", ret);
-            return ERR_DD_FAILED;
+            return DO_APPLY_ERR_DD_FAILED;
         }
 				ret = system(rfcmd);
         if (ret != 0) {
             fprintf(stderr, "resize2fs command failed for rootfs.img (exit code %d)\n", ret);
-            return ERR_DD_FAILED;
+            return DO_APPLY_ERR_DD_FAILED;
         }
         
     } else {
@@ -139,11 +139,11 @@ int do_apply() {
     		int new_val = (boot_kernel == 0) ? 0 : 1;
         if (write_uboot_env("boot_kernel", new_val ? "1" : "0") != 0) {
             fprintf(stderr, "fw_setenv boot_kernel failed\n");
-            return ERR_ENV_WRITE_FAILED;
+            return DO_APPLY_ERR_ENV_WRITE;
         }
         if (write_uboot_env("boot_kl_count", "1") != 0) {
             fprintf(stderr, "fw_setenv boot_kl_count failed\n");
-            return ERR_ENV_WRITE_FAILED;
+            return DO_APPLY_ERR_ENV_WRITE;
         }
         printf("Set boot_kernel=%d, boot_kl_count=1\n", new_val);
     	}
@@ -152,17 +152,17 @@ int do_apply() {
     		int new_val = (boot_rootfs == 0) ? 0 : 1;
         if (write_uboot_env("boot_rootfs", new_val ? "1" : "0") != 0) {
             fprintf(stderr, "fw_setenv boot_rootfs failed\n");
-            return ERR_ENV_WRITE_FAILED;
+            return DO_APPLY_ERR_ENV_WRITE;
         }
         if (write_uboot_env("boot_rf_count", "1") != 0) {
             fprintf(stderr, "fw_setenv boot_rf_count failed\n");
-            return ERR_ENV_WRITE_FAILED;
+            return DO_APPLY_ERR_ENV_WRITE;
         }
         printf("Set boot_rootfs=%d, boot_rf_count=1\n", new_val);
     	}
-    	/* ¸ù¾Ýµ±Ç° boot_rootfs ÇÐ»» */
+    	/* ï¿½ï¿½ï¿½Ýµï¿½Ç° boot_rootfs ï¿½Ð»ï¿½ */
       if (boot_kernel == 0) {
-          /* ÇÐ»»µ½µÚ¶þÌ× rootfs */
+          /* ï¿½Ð»ï¿½ï¿½ï¿½ï¿½Ú¶ï¿½ï¿½ï¿½ rootfs */
           if(boot_rootfs == 0)
            {
             //strcpy(new_bootcmd, "run setargs_mmc boot_normal_2");
@@ -175,7 +175,7 @@ int do_apply() {
            }
            
        } else {
-           /* ÇÐ»»»ØµÚÒ»Ì× rootfs */
+           /* ï¿½Ð»ï¿½ï¿½Øµï¿½Ò»ï¿½ï¿½ rootfs */
            if(boot_rootfs == 0)
            {
            	//strcpy(new_bootcmd, "run setargs_mmc boot_normal");
@@ -191,38 +191,38 @@ int do_apply() {
        write_uboot_env("bootcmd", new_bootcmd);
     }
 
-    /* É¾³ýÁ½¸öÉý¼¶ÎÄ¼þ */
+    /* É¾ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ä¼ï¿½ */
     if (remove(KERNEL_IMG) != 0 && errno != ENOENT) {
         perror("remove kernel.img");
-        return ERR_FILE_DELETE_FAILED;
+        return DO_APPLY_ERR_FILE_DELETE;
     }
     if (remove(ROOTFS_IMG) != 0 && errno != ENOENT) {
         perror("remove rootfs.img");
-        return ERR_FILE_DELETE_FAILED;
+        return DO_APPLY_ERR_FILE_DELETE;
     }
     printf("Deleted kernel.img and rootfs.img (if they existed).\n");
 
-    return SUCCESS;
+    return DO_APPLY_OK;
 }
 /*
 int main() {
     printf("===== Starting do_apply() =====\n");
     int result = do_apply();
-    if (result == SUCCESS) {
+    if (result == DO_APPLY_OK) {
         printf("===== do_apply() succeeded =====\n");
     } else {
         printf("===== do_apply() failed with error code %d =====\n", result);
         switch (result) {
-            case ERR_DD_FAILED:
+            case DO_APPLY_ERR_DD_FAILED:
                 printf("Reason: dd command execution failed\n");
                 break;
-            case ERR_ENV_READ_FAILED:
+            case DO_APPLY_ERR_ENV_READ:
                 printf("Reason: Failed to read U-Boot environment\n");
                 break;
-            case ERR_ENV_WRITE_FAILED:
+            case DO_APPLY_ERR_ENV_WRITE:
                 printf("Reason: Failed to write U-Boot environment\n");
                 break;
-            case ERR_FILE_DELETE_FAILED:
+            case DO_APPLY_ERR_FILE_DELETE:
                 printf("Reason: Failed to delete upgrade files\n");
                 break;
             default:

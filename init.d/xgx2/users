@@ -1,0 +1,6 @@
+# XG1X2 用户账户文件
+# 格式: 用户名|权限|激活|密码($1$开头=明文存储)
+# 权限: 15=特权, 5=普通用户
+# 默认账户: root/root(特权), operator/operator(普通)
+root|15|1|$1$root
+operator|5|1|$1$operator

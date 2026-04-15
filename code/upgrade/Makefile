@@ -28,9 +28,7 @@ LDFLAGS := -lpthread
 
 
 TARGET_LIB := libxg1x2_upgrade.a
-OBJS := src/xg1x2_upgrade.o \
-        src/lx_unpacker.o \
-        src/lx_upgrade.o
+OBJS := src/xg1x2_upgrade.o
 
 .PHONY: all clean
 

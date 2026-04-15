@@ -1,0 +1,20 @@
+{
+  "ip": "192.168..88",
+  "netmask": "255.255.255.0",
+  "gateway": "192.168.5.88",
+  "hostname": "MicasBOX",
+  "prompt_name": "Micas",
+  "telnet_enabled": 0,
+  "ssh_enabled": 1,
+  "log_enabled": 1,
+  "snmp_port": 161,
+  "snmp_version": "v2c",
+  "snmp_community": "public",
+  "snmp_trap_port": 162,
+  "syslog_port": 514,
+  "ntp_server": "pool.ntp.org",
+  "timezone": "Asia/Tokyo",
+  "switch_port": 1,
+  "switch_count": 2,
+  "serial_dev": "/dev/ttyAS0"
+}

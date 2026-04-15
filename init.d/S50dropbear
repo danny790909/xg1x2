@@ -2,13 +2,12 @@
 #
 # Starts dropbear sshd.
 #
-
 # Allow a few customizations from a config file
 test -r /etc/default/dropbear && . /etc/default/dropbear
-
 start() {
-	DROPBEAR_ARGS="$DROPBEAR_ARGS -R"
-
+	# DROPBEAR_ARGS="-I 3600 -K 30" # 1小时超时 + 30秒心跳
+	# 这一行是关键：永不超时 + 30秒心跳
+	DROPBEAR_ARGS="-I 0 -K 30"
 	# If /etc/dropbear is a symlink to /var/run/dropbear, and
 	#   - the filesystem is RO (i.e. we can not rm the symlink),
 	#     create the directory pointed to by the symlink.
@@ -25,10 +24,8 @@ start() {
 			mkdir -p "$(readlink /etc/dropbear)"
 		fi
 	fi
-
 	printf "Starting dropbear sshd: "
 	umask 077
-
 	start-stop-daemon -S -q -p /var/run/dropbear.pid \
 		--exec /usr/sbin/dropbear -- $DROPBEAR_ARGS
 	[ $? = 0 ] && echo "OK" || echo "FAIL"
@@ -42,7 +39,6 @@ restart() {
 	stop
 	start
 }
-
 case "$1" in
   start)
   	start
@@ -57,5 +53,4 @@ case "$1" in
 	echo "Usage: $0 {start|stop|restart}"
 	exit 1
 esac
-
 exit $?
